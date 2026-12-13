@@ -1,0 +1,7 @@
+# Runtime SQLite traffic history & logs
+data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+node_modules/

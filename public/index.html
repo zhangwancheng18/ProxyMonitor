@@ -1,0 +1,1360 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>多代理与总流量实时监控面板</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --bg-sub: #0b1220;
+    --card: #1e293b;
+    --card-hover: #263449;
+    --border: #334155;
+    --border-soft: rgba(51, 65, 85, 0.6);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --up: #f97316;
+    --down: #38bdf8;
+    --direct: #10b981;
+    --ok: #22c55e;
+    --warn: #eab308;
+    --danger: #ef4444;
+    --accent: #6366f1;
+    --tip-bg: #020617;
+    --row-hover: rgba(255, 255, 255, 0.03);
+    --shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+  }
+  [data-theme="light"] {
+    --bg: #f1f5f9;
+    --bg-sub: #e2e8f0;
+    --card: #ffffff;
+    --card-hover: #f8fafc;
+    --border: #cbd5e1;
+    --border-soft: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --up: #ea580c;
+    --down: #0284c7;
+    --direct: #059669;
+    --ok: #16a34a;
+    --warn: #ca8a04;
+    --danger: #dc2626;
+    --accent: #4f46e5;
+    --tip-bg: #0f172a;
+    --row-hover: rgba(15, 23, 42, 0.03);
+    --shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { overflow-y: scroll; scrollbar-gutter: stable; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    padding: 18px;
+    transition: background 0.2s, color 0.2s;
+  }
+  .container { max-width: 1380px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 12px;
+  }
+  .title-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  h1 { font-size: 20px; font-weight: 700; letter-spacing: 0.2px; margin-right: 4px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: rgba(34, 197, 94, 0.14); color: var(--ok);
+  }
+  .badge.offline { background: rgba(148, 163, 184, 0.14); color: var(--muted); }
+  .badge.info { background: rgba(99, 102, 241, 0.14); color: var(--accent); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+  button {
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 13px;
+    transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+  }
+  button:hover { background: var(--card-hover); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { opacity: 0.92; background: var(--accent); }
+  button.sm { padding: 3px 7px; font-size: 11px; border-radius: 5px; }
+  button.danger-sm {
+    background: rgba(239, 68, 68, 0.13); color: var(--danger); border-color: rgba(239, 68, 68, 0.35);
+    padding: 3px 7px; font-size: 11px; border-radius: 5px;
+  }
+  button.danger-sm:hover { background: rgba(239, 68, 68, 0.24); }
+  button.direct-sm {
+    background: rgba(16, 185, 129, 0.13); color: var(--direct); border-color: rgba(16, 185, 129, 0.35);
+    padding: 3px 7px; font-size: 11px; border-radius: 5px;
+  }
+  button.direct-sm:hover { background: rgba(16, 185, 129, 0.24); }
+
+  input[type="text"], input[type="date"], input[type="number"], select {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    padding: 6px 10px; border-radius: 8px; font-size: 13px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+
+  .sub-bar {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 15px; margin-bottom: 12px; box-shadow: var(--shadow);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 13px;
+  }
+  .sub-left { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .sub-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+  .source-pills { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .src-btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--bg); border: 1px solid var(--border); color: var(--muted);
+    padding: 5px 11px; border-radius: 8px; font-size: 12px; font-weight: 600;
+  }
+  .src-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .src-btn .sdot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .src-btn .sdot.on { background: var(--ok); }
+  .src-btn.active .sdot.on { background: #86efac; }
+
+  .seg-group {
+    display: inline-flex; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 7px; padding: 2px; gap: 2px;
+  }
+  .seg-btn {
+    background: transparent; border: none; color: var(--muted);
+    padding: 3px 9px; border-radius: 5px; font-size: 12px;
+  }
+  .seg-btn.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .seg-btn:hover:not(.active) { color: var(--text); background: var(--row-hover); }
+
+  .grid-5 {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+    gap: 12px; margin-bottom: 14px;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 15px; box-shadow: var(--shadow);
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 5px; display: flex; justify-content: space-between; gap: 6px; }
+  .kpi-val { font-size: 23px; font-weight: 700; margin-bottom: 6px; }
+  .kpi-sub { font-size: 12px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+  .up-text { color: var(--up); font-weight: 600; }
+  .down-text { color: var(--down); font-weight: 600; }
+  .direct-text { color: var(--direct); font-weight: 600; }
+
+  .progress-wrap {
+    height: 6px; background: var(--bg-sub); border-radius: 999px; overflow: hidden; margin-top: 8px;
+    display: flex;
+  }
+  .progress-bar { height: 100%; background: var(--ok); transition: width 0.3s, background 0.3s; }
+  .progress-bar.warn { background: var(--warn); }
+  .progress-bar.danger { background: var(--danger); }
+  .progress-bar.proxy-part { background: var(--up); }
+  .progress-bar.direct-part { background: var(--direct); }
+
+  .charts-grid {
+    display: grid; grid-template-columns: 1fr 1.65fr; gap: 14px; margin-bottom: 14px;
+  }
+  @media (max-width: 920px) { .charts-grid { grid-template-columns: 1fr; } }
+  .card-title {
+    font-size: 14px; font-weight: 600; margin-bottom: 12px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .legend { display: flex; gap: 10px; font-size: 12px; color: var(--muted); align-items: center; flex-wrap: wrap; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+
+  .bar-chart { display: flex; align-items: flex-end; gap: 3px; height: 162px; padding-top: 10px; }
+  .bar-col {
+    flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end;
+    position: relative;
+  }
+  .bar-track {
+    width: 100%; flex: 1; display: flex; align-items: flex-end; justify-content: center;
+    border-bottom: 1px solid var(--border);
+  }
+  .bar-stack {
+    width: 100%; max-width: 18px; display: flex; flex-direction: column; justify-content: flex-end;
+    border-radius: 3px 3px 0 0; overflow: hidden; background: rgba(148, 163, 184, 0.08);
+  }
+  .bar-up { background: var(--up); width: 100%; }
+  .bar-down { background: var(--down); width: 100%; }
+  .bar-direct { background: var(--direct); width: 100%; }
+  .bar-label { font-size: 10px; color: var(--muted); margin-top: 5px; height: 14px; line-height: 14px; white-space: nowrap; }
+  .bar-col:hover .bar-tip { display: block; }
+  .bar-tip {
+    display: none; position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%);
+    background: var(--tip-bg); border: 1px solid var(--border); color: #f8fafc;
+    padding: 6px 9px; border-radius: 6px; font-size: 11px; white-space: nowrap; z-index: 10;
+    pointer-events: none; margin-bottom: 4px;
+  }
+
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
+  .tab-btn {
+    background: transparent; border: 1px solid var(--border); color: var(--muted);
+    padding: 6px 13px; border-radius: 8px; font-size: 13px; font-weight: 600;
+  }
+  .tab-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .tab-right { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--border-soft); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+  tr:hover td { background: var(--row-hover); }
+  tr.clickable { cursor: pointer; }
+  .tag { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+  .tag-proxy { background: rgba(249, 115, 22, 0.16); color: var(--up); }
+  .tag-direct { background: rgba(16, 185, 129, 0.16); color: var(--direct); }
+  .tag-reject { background: rgba(239, 68, 68, 0.16); color: var(--danger); }
+  .tag-src { background: rgba(99, 102, 241, 0.14); color: var(--accent); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  .truncate { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .btn-row { display: inline-flex; gap: 4px; white-space: nowrap; }
+
+  .alert-item {
+    padding: 10px 12px; border-radius: 8px; background: rgba(239, 68, 68, 0.09);
+    border: 1px solid rgba(239, 68, 68, 0.3); margin-bottom: 8px;
+  }
+  .alert-head { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; color: var(--danger); margin-bottom: 3px; }
+  .alert-msg { font-size: 12px; color: var(--text); }
+
+  .modal-bg {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.55);
+    align-items: center; justify-content: center; z-index: 100; padding: 16px;
+  }
+  .modal-bg.show { display: flex; }
+  .modal {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 20px; width: 100%; max-width: 540px; max-height: 88vh; overflow-y: auto;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.35);
+  }
+  .modal h2 { font-size: 16px; margin-bottom: 14px; }
+  .section-title { font-size: 12px; font-weight: 700; color: var(--accent); margin: 14px 0 8px; }
+  .field { margin-bottom: 10px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .field input[type="number"], .field input[type="text"] { width: 100%; }
+  .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
+  .rule-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; border: 1px solid var(--border-soft); border-radius: 8px; margin-bottom: 6px;
+    background: var(--bg);
+  }
+
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; background: var(--tip-bg); color: #f8fafc;
+    border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; font-size: 13px;
+    opacity: 0; transform: translateY(10px); transition: all 0.25s; pointer-events: none; z-index: 200;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="title-wrap">
+      <h1 data-i18n="appTitle">多代理与总流量实时监控</h1>
+      <div id="statusPills" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+      <span id="nightBadge" class="badge info" style="display:none;"></span>
+    </div>
+    <div class="actions">
+      <span id="lastTime" style="font-size:12px;color:var(--muted);"></span>
+      <button id="langBtn" onclick="toggleLang()">EN</button>
+      <button id="themeBtn" onclick="toggleTheme()">☀️ 浅色</button>
+      <button onclick="openRulesModal()"><span data-i18n="btnRules">Clash 规则</span> (<span id="ruleCount">0</span>)</button>
+      <button onclick="testAlert()" data-i18n="btnTestAlert">测试弹窗</button>
+      <button class="primary" onclick="openSettings()" data-i18n="btnSettings">设置</button>
+    </div>
+  </header>
+
+  <div class="sub-bar">
+    <div class="sub-left">
+      <div class="source-pills" id="sourcePills"></div>
+    </div>
+    <div class="sub-right">
+      <span style="font-size:12px;color:var(--muted);"><span data-i18n="monthProxyLbl">本月代理：</span><strong class="up-text" id="monthProxy">--</strong></span>
+      <span id="subInfoSpan" style="font-size:12px;color:var(--muted);display:none;">| <span data-i18n="clashSubLbl">Clash 订阅：</span><strong id="subName">--</strong> (<span id="subQuota">--</span>)</span>
+      <input type="date" id="datePicker" onchange="onDateChange(this.value)">
+      <button id="backTodayBtn" class="sm" style="display:none;" onclick="jumpToToday()" data-i18n="btnBackToday">回到今天</button>
+    </div>
+  </div>
+
+  <div class="grid-5">
+    <div class="card">
+      <div class="kpi-label"><span id="kpiDateTitle">今日总流量</span><span id="viewDateTag"></span></div>
+      <div class="kpi-val" id="viewAllTotal">0 B</div>
+      <div class="kpi-sub">
+        <span><span data-i18n="lblProxy">代理</span> <span class="up-text" id="viewAllProxy">0 B</span></span>
+        <span><span data-i18n="lblDirect">直连</span> <span class="direct-text" id="viewAllDirect">0 B</span></span>
+      </div>
+      <div class="progress-wrap" id="ratioBarWrap">
+        <div id="viewProxyRatioBar" class="progress-bar proxy-part" style="width:0%"></div>
+        <div id="viewDirectRatioBar" class="progress-bar direct-part" style="width:0%"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="kpi-label"><span id="kpiProxyTitle">今日代理流量</span><span id="proxyRatioText"></span></div>
+      <div class="kpi-val" id="viewProxyTotal">0 B</div>
+      <div class="kpi-sub">
+        <span><span data-i18n="lblUpload">上传</span> <span class="up-text" id="viewProxyUp">0 B</span></span>
+        <span><span data-i18n="lblDownload">下载</span> <span class="down-text" id="viewProxyDown">0 B</span></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="kpi-label"><span data-i18n="kpiHourTitle">本小时代理流量</span><span id="hourLimitLabel"></span></div>
+      <div class="kpi-val" id="curHourTotal">0 B</div>
+      <div class="kpi-sub">
+        <span><span data-i18n="lblUpload">上传</span> <span class="up-text" id="curHourUp">0 B</span></span>
+        <span><span data-i18n="lblHourAll">本小时总计</span> <strong id="curHourAll">0 B</strong></span>
+      </div>
+      <div class="progress-wrap"><div id="hourProgress" class="progress-bar" style="width:0%"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="kpi-label"><span data-i18n="kpiSpeedTitle">实时速率（1 秒精度）</span><span><span data-i18n="lblActive">活跃</span> <strong id="connCount">0</strong></span></div>
+      <div class="kpi-val" style="font-size:18px;line-height:1.45;">
+        <span style="font-size:12px;color:var(--muted);font-weight:400;" data-i18n="lblProxy">代理</span>
+        <span class="up-text" id="liveProxyUp">0 B/s</span>
+        <span style="color:var(--muted);font-size:13px;">/</span>
+        <span class="down-text" id="liveProxyDown">0 B/s</span>
+      </div>
+      <div class="kpi-sub">
+        <span><span data-i18n="lblTotalSpeed">总速率</span> ↑<strong id="liveTotalUp">0 B/s</strong> ↓<strong id="liveTotalDown">0 B/s</strong></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="kpi-label"><span data-i18n="kpiAllTitle">历史累计总流量</span><span id="allDaysText"></span></div>
+      <div class="kpi-val" id="allTimeTotal">0 B</div>
+      <div class="kpi-sub">
+        <span><span data-i18n="lblCumProxy">累计代理</span> <span class="up-text" id="allTimeProxy">0 B</span></span>
+        <span><span data-i18n="lblCumDirect">累计直连</span> <span class="direct-text" id="allTimeDirect">0 B</span></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="speedChartTitle">实时速率曲线（近 90 秒）</span>
+        <div class="legend">
+          <span><i class="swatch" style="background:var(--up)"></i><span data-i18n="lblUpload">上传</span></span>
+          <span><i class="swatch" style="background:var(--down)"></i><span data-i18n="lblDownload">下载</span></span>
+          <div class="seg-group">
+            <button class="seg-btn active" id="speedModeProxy" onclick="setSpeedMode('proxy')" data-i18n="segProxyOnly">仅代理</button>
+            <button class="seg-btn" id="speedModeTotal" onclick="setSpeedMode('total')" data-i18n="segTotalSpeed">总速率</button>
+          </div>
+        </div>
+      </div>
+      <svg id="speedSvg" viewBox="0 0 400 145" style="width:100%;height:155px;display:block;"></svg>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span id="barChartTitle">今日 24 小时流量分布</span>
+        <div class="legend">
+          <span><i class="swatch" style="background:var(--up)"></i><span data-i18n="lblProxyUp">代理上传</span></span>
+          <span><i class="swatch" style="background:var(--down)"></i><span data-i18n="lblProxyDown">代理下载</span></span>
+          <span id="directLegend" style="display:none;"><i class="swatch" style="background:var(--direct)"></i><span data-i18n="lblDirect">直连</span></span>
+          <div class="seg-group">
+            <button class="seg-btn active" id="barModeProxy" onclick="setBarMode('proxy')" data-i18n="segProxyOnly">仅代理</button>
+            <button class="seg-btn" id="barModeTotal" onclick="setBarMode('total')" data-i18n="segTotalTraffic">总流量</button>
+          </div>
+        </div>
+      </div>
+      <div id="hourlyChart" class="bar-chart"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="tabs">
+      <button class="tab-btn active" id="tabBtn-conns" onclick="switchTab('conns', this)" data-i18n="tabConns">实时活跃连接</button>
+      <button class="tab-btn" id="tabBtn-procs" onclick="switchTab('procs', this)" data-i18n="tabProcs">进程排行</button>
+      <button class="tab-btn" id="tabBtn-domains" onclick="switchTab('domains', this)" data-i18n="tabDomains">域名排行</button>
+      <button class="tab-btn" id="tabBtn-daily" onclick="switchTab('daily', this)" data-i18n="tabDaily">每日历史统计</button>
+      <button class="tab-btn" id="tabBtn-alerts" onclick="switchTab('alerts', this)"><span data-i18n="tabAlerts">告警记录</span> (<span id="alertBadge">0</span>)</button>
+      <div class="tab-right" id="tabTools"></div>
+    </div>
+    <div id="tabContent" class="table-wrap"></div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div id="settingsModal" class="modal-bg">
+  <div class="modal">
+    <h2 data-i18n="mSetTitle">告警、熔断与多代理接口设置</h2>
+    <div class="section-title" data-i18n="mSetSec1">基础告警阈值</div>
+    <div class="field-row">
+      <div class="field">
+        <label data-i18n="fHourly">单小时代理上限（MB，0=关闭）</label>
+        <input type="number" id="cfgHourlyLimit" min="0" step="50">
+      </div>
+      <div class="field">
+        <label data-i18n="fSingle">单连接上传告警（MB，0=关闭）</label>
+        <input type="number" id="cfgSingleLimit" min="0" step="10">
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label data-i18n="fSustSpeed">持续高速上传速率（KB/s，0=关闭）</label>
+        <input type="number" id="cfgSustainedSpeed" min="0" step="100">
+      </div>
+      <div class="field">
+        <label data-i18n="fSustDur">持续时长触发（秒）</label>
+        <input type="number" id="cfgSustainedDur" min="10" step="10">
+      </div>
+    </div>
+
+    <div class="section-title" data-i18n="mSetSec2">夜间自动熔断（对所有支持 API 的代理生效）</div>
+    <div class="field" style="display:flex;align-items:center;gap:8px;">
+      <input type="checkbox" id="cfgNightKillEnabled">
+      <label for="cfgNightKillEnabled" style="margin:0;color:var(--text);" data-i18n="fNightEnable">启用夜间异常上传自动断开连接</label>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label data-i18n="fNightStart">夜间开始小时（0-23）</label>
+        <input type="number" id="cfgNightStart" min="0" max="23">
+      </div>
+      <div class="field">
+        <label data-i18n="fNightEnd">夜间结束小时（0-23）</label>
+        <input type="number" id="cfgNightEnd" min="0" max="23">
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label data-i18n="fNightMB">夜间单连接自动熔断（MB）</label>
+        <input type="number" id="cfgNightKillMB" min="20" step="20">
+      </div>
+      <div class="field">
+        <label data-i18n="fCooldown">同类告警冷却（分钟）</label>
+        <input type="number" id="cfgCooldown" min="1" step="1">
+      </div>
+    </div>
+    <div class="field" style="display:flex;align-items:center;gap:8px;">
+      <input type="checkbox" id="cfgDesktopAlert">
+      <label for="cfgDesktopAlert" style="margin:0;color:var(--text);" data-i18n="fDesktopAlert">启用 Windows 桌面弹窗通知</label>
+    </div>
+
+    <div class="section-title" data-i18n="mSetSec3">v2rayN 接口地址（默认自动适配）</div>
+    <div class="field-row">
+      <div class="field">
+        <label data-i18n="fSingbox">sing-box Clash API 地址</label>
+        <input type="text" id="cfgV2SingboxUrl" placeholder="http://127.0.0.1:10814">
+      </div>
+      <div class="field">
+        <label data-i18n="fXray">Xray Metrics 地址</label>
+        <input type="text" id="cfgV2XrayUrl" placeholder="http://127.0.0.1:10812/debug/vars">
+      </div>
+    </div>
+
+    <div class="section-title" data-i18n="mSetSec4">其他自定义 Clash API 代理（Mihomo Party / FlClash / Nekoray 等）</div>
+    <div id="customEpList" style="margin-bottom:8px;"></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      <input type="text" id="newEpName" style="width:130px;">
+      <input type="text" id="newEpUrl" placeholder="http://127.0.0.1:9090" style="flex:1;min-width:150px;">
+      <input type="text" id="newEpSecret" style="width:110px;">
+      <button onclick="addCustomEp()" data-i18n="btnAdd">添加</button>
+    </div>
+
+    <div class="modal-actions">
+      <button onclick="closeModal('settingsModal')" data-i18n="btnCancel">取消</button>
+      <button class="primary" onclick="saveSettings()" data-i18n="btnSave">保存生效</button>
+    </div>
+  </div>
+</div>
+
+<!-- Clash Custom Rules Modal -->
+<div id="rulesModal" class="modal-bg">
+  <div class="modal">
+    <h2 data-i18n="mRulesTitle">Clash 自定义置顶规则（永久生效）</h2>
+    <p style="font-size:12px;color:var(--muted);margin-bottom:12px;" data-i18n="mRulesDesc">
+      规则自动写入检测到的 Clash 配置目录 profiles/Script.js 并热重载内核，更新订阅不丢失。
+    </p>
+    <div style="display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap;">
+      <select id="newRuleType">
+        <option value="DOMAIN" data-i18n="optDomain">域名 (DOMAIN)</option>
+        <option value="DOMAIN-SUFFIX" data-i18n="optDomainSuffix">域名后缀 (DOMAIN-SUFFIX)</option>
+        <option value="PROCESS-NAME" data-i18n="optProc">进程名 (PROCESS-NAME)</option>
+      </select>
+      <input type="text" id="newRulePayload" style="flex:1;min-width:160px;">
+      <select id="newRuleAction">
+        <option value="REJECT" data-i18n="optReject">REJECT 拦截</option>
+        <option value="DIRECT" data-i18n="optDirect">DIRECT 直连</option>
+      </select>
+      <button class="primary" onclick="addCustomRuleFromForm()" data-i18n="btnAdd">添加</button>
+    </div>
+    <div id="rulesList"></div>
+    <div class="modal-actions">
+      <button onclick="closeModal('rulesModal')" data-i18n="btnClose">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const PM_I18N = {
+  zh: {
+    pageTitle: '多代理与总流量实时监控面板',
+    appTitle: '多代理与总流量实时监控',
+    btnRules: 'Clash 规则', btnTestAlert: '测试弹窗', btnSettings: '设置',
+    themeLight: '☀️ 浅色', themeDark: '🌙 深色',
+    monthProxyLbl: '本月代理：', clashSubLbl: 'Clash 订阅：', btnBackToday: '回到今天',
+    lblProxy: '代理', lblDirect: '直连', lblUpload: '上传', lblDownload: '下载',
+    lblHourAll: '本小时总计', kpiHourTitle: '本小时代理流量',
+    kpiSpeedTitle: '实时速率（1 秒精度）', lblActive: '活跃', lblTotalSpeed: '总速率',
+    kpiAllTitle: '历史累计总流量', lblCumProxy: '累计代理', lblCumDirect: '累计直连',
+    speedChartTitle: '实时速率曲线（近 90 秒）', segProxyOnly: '仅代理', segTotalSpeed: '总速率',
+    lblProxyUp: '代理上传', lblProxyDown: '代理下载', segTotalTraffic: '总流量',
+    tabConns: '实时活跃连接', tabProcs: '进程排行', tabDomains: '域名排行',
+    tabDaily: '每日历史统计', tabAlerts: '告警记录',
+    mSetTitle: '告警、熔断与多代理接口设置', mSetSec1: '基础告警阈值',
+    fHourly: '单小时代理上限（MB，0=关闭）', fSingle: '单连接上传告警（MB，0=关闭）',
+    fSustSpeed: '持续高速上传速率（KB/s，0=关闭）', fSustDur: '持续时长触发（秒）',
+    mSetSec2: '夜间自动熔断（对所有支持 API 的代理生效）', fNightEnable: '启用夜间异常上传自动断开连接',
+    fNightStart: '夜间开始小时（0-23）', fNightEnd: '夜间结束小时（0-23）',
+    fNightMB: '夜间单连接自动熔断（MB）', fCooldown: '同类告警冷却（分钟）',
+    fDesktopAlert: '启用 Windows 桌面弹窗通知',
+    mSetSec3: 'v2rayN 接口地址（默认自动适配）', fSingbox: 'sing-box Clash API 地址', fXray: 'Xray Metrics 地址',
+    mSetSec4: '其他自定义 Clash API 代理（Mihomo Party / FlClash / Nekoray 等）',
+    phEpName: '名称 (如 MihomoParty)', phEpSecret: 'secret (可选)',
+    btnAdd: '添加', btnCancel: '取消', btnSave: '保存生效', btnClose: '关闭',
+    mRulesTitle: 'Clash 自定义置顶规则（永久生效）',
+    mRulesDesc: '规则自动写入检测到的 Clash 配置目录 profiles/Script.js 并热重载内核，更新订阅不丢失。',
+    optDomain: '域名 (DOMAIN)', optDomainSuffix: '域名后缀 (DOMAIN-SUFFIX)', optProc: '进程名 (PROCESS-NAME)',
+    optReject: 'REJECT 拦截', optDirect: 'DIRECT 直连',
+    phRulePayload: '例如 play.googleapis.com 或 python.exe',
+    ratioTip: '橙色：代理占比 / 绿色：直连占比',
+    svcOffline: '监控服务未响应', waitProxy: '等待代理启动...', notRunning: '未运行', offlineTag: '离线',
+    updatedAt: '更新于 ', nightGuard: '夜间熔断 ', allProxies: '全部代理',
+    subRemain: '余 ', subUnsynced: '未同步',
+    todayTotal: '今日总流量', totalTraffic: '总流量', todayProxy: '今日代理流量', proxyTraffic: '代理流量',
+    hourlyDist: ' 24 小时流量分布', todayWord: '今日', ratioOfTotal: '占总流量 ',
+    limitPrefix: '阈值 ', alertOff: '告警已关闭', daysRecorded: '已记录 {n} 天',
+    collectingSpeed: '正在采集实时速率...', peak: '峰值 ',
+    tipProxyUp: '代理上传', tipProxyDown: '代理下载', tipDirect: '直连流量', tipSlotTotal: '该时段总计',
+    searchPh: '搜索进程或域名...', sortProxy: '按代理', sortTotal: '按总流量',
+    emptyConns: '当前暂无符合条件的活跃连接', emptyProcs: '该条件下暂无进程流量记录',
+    emptyDomains: '该条件下暂无域名流量记录', emptyDaily: '暂无每日历史记录',
+    emptyAlerts: '暂无流量异常告警，运行正常', clearAlerts: '清空告警记录',
+    thSrc: '代理来源', thProc: '进程', thHost: '目标域名 / IP', thChain: '类型 / 链路',
+    thUp: '累计上传', thDown: '累计下载', thSpeed: '实时速率', thActions: '快速操作',
+    btnCloseConn: '断开', btnBlock: '拦截', btnDirect: '直连', btnProcDirect: '进程直连',
+    thProcName: '进程名', thProxyTotal: '代理合计', thDirectTotal: '直连合计', thAllTotal: '总流量合计', thClashRule: 'Clash 快捷规则',
+    thDomain: '目标域名', thOwnerProc: '所属进程', thDate: '日期', thDayTotal: '当日总流量', thProxyPct: '代理占比',
+    dailyHint: '提示：点击任意日期行，可直接下钻查看当天的 24 小时分布、进程排行与域名排行。',
+    curTag: '当前', emptyRules: '暂无自定义规则', emptyCustomEp: '暂无额外自定义代理接口',
+    btnDelete: '删除', btnRemove: '移除',
+    toastSwitchedDate: '已切换到 {d} 的历史详情', toastClosed: '已断开该连接',
+    confirmRule: '确认写入 Clash 规则「{r}」（{l}）并立即热重载吗？',
+    permReject: '永久拦截', permDirect: '永久直连',
+    toastRuleOk: '规则已生效：{r}（已断开 {c} 条活跃连接）', alertAddErr: '添加失败：',
+    toastRuleAdded: '已添加并热重载：{r}', toastRuleRemoved: '已移除规则：{r}',
+    toastTestAlert: '已发送测试弹窗通知', toastSaved: '设置已保存并立即生效'
+  },
+  en: {
+    pageTitle: 'ProxyMonitor · Multi-Proxy & Traffic Dashboard',
+    appTitle: 'ProxyMonitor · Live Traffic',
+    btnRules: 'Clash Rules', btnTestAlert: 'Test Alert', btnSettings: 'Settings',
+    themeLight: '☀️ Light', themeDark: '🌙 Dark',
+    monthProxyLbl: 'Month Proxy: ', clashSubLbl: 'Clash Sub: ', btnBackToday: 'Today',
+    lblProxy: 'Proxy', lblDirect: 'Direct', lblUpload: 'Up', lblDownload: 'Down',
+    lblHourAll: 'Hour Total', kpiHourTitle: 'Current Hour Proxy Traffic',
+    kpiSpeedTitle: 'Live Speed (1s precision)', lblActive: 'Active', lblTotalSpeed: 'Total',
+    kpiAllTitle: 'All-Time Cumulative Traffic', lblCumProxy: 'Total Proxy', lblCumDirect: 'Total Direct',
+    speedChartTitle: 'Live Speed Curve (Last 90s)', segProxyOnly: 'Proxy Only', segTotalSpeed: 'Total Speed',
+    lblProxyUp: 'Proxy Up', lblProxyDown: 'Proxy Down', segTotalTraffic: 'Total',
+    tabConns: 'Active Connections', tabProcs: 'Top Processes', tabDomains: 'Top Domains',
+    tabDaily: 'Daily History', tabAlerts: 'Alerts',
+    mSetTitle: 'Alerts, Auto-Kill & Proxy Endpoints', mSetSec1: 'Alert Thresholds',
+    fHourly: 'Hourly Proxy Limit (MB, 0=off)', fSingle: 'Single-Conn Upload Alert (MB, 0=off)',
+    fSustSpeed: 'Sustained Upload Speed (KB/s, 0=off)', fSustDur: 'Trigger Duration (sec)',
+    mSetSec2: 'Night Auto-Kill (all API-capable proxies)', fNightEnable: 'Auto-close abnormal upload connections at night',
+    fNightStart: 'Night Start Hour (0-23)', fNightEnd: 'Night End Hour (0-23)',
+    fNightMB: 'Night Single-Conn Kill Threshold (MB)', fCooldown: 'Alert Cooldown (min)',
+    fDesktopAlert: 'Enable Windows desktop toast notifications',
+    mSetSec3: 'v2rayN API Endpoints (auto-detected by default)', fSingbox: 'sing-box Clash API URL', fXray: 'Xray Metrics URL',
+    mSetSec4: 'Custom Clash API Endpoints (Mihomo Party / FlClash / Nekoray)',
+    phEpName: 'Name (e.g. MihomoParty)', phEpSecret: 'secret (optional)',
+    btnAdd: 'Add', btnCancel: 'Cancel', btnSave: 'Save & Apply', btnClose: 'Close',
+    mRulesTitle: 'Clash Custom Pinned Rules (Persistent)',
+    mRulesDesc: 'Rules are written into detected Clash profiles/Script.js and hot-reloaded without being lost on subscription updates.',
+    optDomain: 'Domain (DOMAIN)', optDomainSuffix: 'Domain Suffix (DOMAIN-SUFFIX)', optProc: 'Process (PROCESS-NAME)',
+    optReject: 'REJECT (Block)', optDirect: 'DIRECT (Bypass)',
+    phRulePayload: 'e.g. play.googleapis.com or python.exe',
+    ratioTip: 'Orange: Proxy share / Green: Direct share',
+    svcOffline: 'Monitor service unreachable', waitProxy: 'Waiting for proxy...', notRunning: 'Offline', offlineTag: 'Offline',
+    updatedAt: 'Updated ', nightGuard: 'Night Guard ', allProxies: 'All Proxies',
+    subRemain: 'Left ', subUnsynced: 'Unsynced',
+    todayTotal: "Today's Total Traffic", totalTraffic: 'Total Traffic', todayProxy: "Today's Proxy Traffic", proxyTraffic: 'Proxy Traffic',
+    hourlyDist: ' 24-Hour Distribution', todayWord: 'Today', ratioOfTotal: 'Proxy share ',
+    limitPrefix: 'Limit ', alertOff: 'Alerts off', daysRecorded: '{n} days logged',
+    collectingSpeed: 'Collecting live speed...', peak: 'Peak ',
+    tipProxyUp: 'Proxy Up', tipProxyDown: 'Proxy Down', tipDirect: 'Direct', tipSlotTotal: 'Slot Total',
+    searchPh: 'Search process or domain...', sortProxy: 'By Proxy', sortTotal: 'By Total',
+    emptyConns: 'No active connections matching filter', emptyProcs: 'No process records found',
+    emptyDomains: 'No domain records found', emptyDaily: 'No daily history yet',
+    emptyAlerts: 'No traffic alerts — all clear', clearAlerts: 'Clear Alerts',
+    thSrc: 'Source', thProc: 'Process', thHost: 'Target Host / IP', thChain: 'Type / Chain',
+    thUp: 'Upload', thDown: 'Download', thSpeed: 'Live Speed', thActions: 'Actions',
+    btnCloseConn: 'Close', btnBlock: 'Block', btnDirect: 'Direct', btnProcDirect: 'Direct Proc',
+    thProcName: 'Process', thProxyTotal: 'Proxy Total', thDirectTotal: 'Direct Total', thAllTotal: 'Grand Total', thClashRule: 'Clash Rule',
+    thDomain: 'Target Domain', thOwnerProc: 'Process', thDate: 'Date', thDayTotal: 'Daily Total', thProxyPct: 'Proxy %',
+    dailyHint: 'Tip: Click any date row to drill down into that day’s 24h chart, top processes, and top domains.',
+    curTag: 'Viewing', emptyRules: 'No custom rules yet', emptyCustomEp: 'No custom proxy endpoints added',
+    btnDelete: 'Delete', btnRemove: 'Remove',
+    toastSwitchedDate: 'Switched to history for {d}', toastClosed: 'Connection closed',
+    confirmRule: 'Add Clash rule "{r}" ({l}) and hot-reload now?',
+    permReject: 'Permanent Block', permDirect: 'Permanent Direct',
+    toastRuleOk: 'Rule applied: {r} (closed {c} active connections)', alertAddErr: 'Failed to add: ',
+    toastRuleAdded: 'Rule added & reloaded: {r}', toastRuleRemoved: 'Rule removed: {r}',
+    toastTestAlert: 'Test notification sent', toastSaved: 'Settings saved & applied'
+  }
+};
+
+let currentLang = localStorage.getItem('pm_lang') === 'en' ? 'en' : 'zh';
+let state = null;
+let selectedDate = '';
+let selectedSource = 'all';
+let currentTab = 'conns';
+let speedMode = 'proxy';
+let barMode = 'proxy';
+let sortMode = 'proxy';
+let proxyOnlyConns = true;
+let searchQuery = '';
+let editingCustomEps = [];
+
+function tr(key) {
+  return (PM_I18N[currentLang] && PM_I18N[currentLang][key] !== undefined) ? PM_I18N[currentLang][key] : key;
+}
+
+function applyLangUI() {
+  document.documentElement.lang = currentLang === 'en' ? 'en' : 'zh-CN';
+  document.title = tr('pageTitle');
+  document.getElementById('langBtn').textContent = currentLang === 'en' ? '中文' : 'EN';
+  document.getElementById('ratioBarWrap').title = tr('ratioTip');
+  document.getElementById('newEpName').placeholder = tr('phEpName');
+  document.getElementById('newEpSecret').placeholder = tr('phEpSecret');
+  document.getElementById('newRulePayload').placeholder = tr('phRulePayload');
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    el.textContent = tr(el.getAttribute('data-i18n'));
+  });
+  const t = document.documentElement.getAttribute('data-theme') || 'dark';
+  document.getElementById('themeBtn').textContent = t === 'light' ? tr('themeDark') : tr('themeLight');
+  // Force tab tools rebuild for new language
+  const tools = document.getElementById('tabTools');
+  if (tools) tools.dataset.mode = '';
+  if (state) renderAll();
+}
+
+function toggleLang() {
+  currentLang = currentLang === 'en' ? 'zh' : 'en';
+  localStorage.setItem('pm_lang', currentLang);
+  applyLangUI();
+}
+
+function applyTheme(t) {
+  document.documentElement.setAttribute('data-theme', t);
+  document.getElementById('themeBtn').textContent = t === 'light' ? tr('themeDark') : tr('themeLight');
+  localStorage.setItem('pm_theme', t);
+}
+applyTheme(localStorage.getItem('pm_theme') || 'dark');
+applyLangUI();
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+  applyTheme(cur === 'light' ? 'dark' : 'light');
+}
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+function fmtBytes(b) {
+  if (!b || b <= 0) return '0 B';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0, v = b;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i >= 2 ? 2 : 1) + ' ' + u[i];
+}
+function fmtSpeed(b) { return fmtBytes(b) + '/s'; }
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+function selectSource(srcId) { selectedSource = srcId; fetchOverview(); }
+function setSpeedMode(m) {
+  speedMode = m;
+  document.getElementById('speedModeProxy').classList.toggle('active', m === 'proxy');
+  document.getElementById('speedModeTotal').classList.toggle('active', m === 'total');
+  if (state) renderSpeedChart(state.live.speedHistory);
+}
+function setBarMode(m) {
+  barMode = m;
+  document.getElementById('barModeProxy').classList.toggle('active', m === 'proxy');
+  document.getElementById('barModeTotal').classList.toggle('active', m === 'total');
+  document.getElementById('directLegend').style.display = m === 'total' ? 'inline-flex' : 'none';
+  if (state) renderHourlyChart(state.hourly24);
+}
+function setSortMode(m) { sortMode = m; renderTabTools(); renderCurrentTab(); }
+function toggleProxyOnly(checked) { proxyOnlyConns = checked; renderCurrentTab(); }
+function onSearchInput(val) { searchQuery = val.trim().toLowerCase(); renderCurrentTab(); }
+function onDateChange(val) { selectedDate = val || ''; fetchOverview(); }
+function jumpToToday() { selectedDate = ''; fetchOverview(); }
+function inspectDate(dateStr) {
+  selectedDate = dateStr;
+  fetchOverview().then(() => {
+    switchTab('procs', document.getElementById('tabBtn-procs'));
+    showToast(tr('toastSwitchedDate').replace('{d}', dateStr));
+  });
+}
+
+async function fetchOverview() {
+  try {
+    const params = new URLSearchParams();
+    if (selectedDate) params.set('date', selectedDate);
+    if (selectedSource && selectedSource !== 'all') params.set('source', selectedSource);
+    const res = await fetch('/api/overview' + (params.toString() ? '?' + params.toString() : ''));
+    state = await res.json();
+    renderAll();
+  } catch (e) {
+    document.getElementById('statusPills').innerHTML = `<span class="badge offline"><span class="dot"></span>${esc(tr('svcOffline'))}</span>`;
+  }
+}
+
+function renderAll() {
+  if (!state) return;
+  const { sources, live, today, viewDate, viewSummary, month, allTime, subscription, hourly24, config, recentAlerts, customRules } = state;
+  const isToday = viewDate === today.date;
+
+  const pillsEl = document.getElementById('statusPills');
+  const onlineSources = (sources || []).filter(s => s.connected);
+  if (onlineSources.length === 0) {
+    pillsEl.innerHTML = `<span class="badge offline"><span class="dot"></span>${esc(tr('waitProxy'))}</span>`;
+  } else {
+    pillsEl.innerHTML = (sources || []).map(s => `
+      <span class="badge ${s.connected ? '' : 'offline'}" title="${esc(s.detail || tr('notRunning'))}">
+        <span class="dot"></span>${esc(s.name)}${s.connected && s.detail ? ' · ' + esc(s.detail) : s.connected ? '' : ' (' + esc(tr('offlineTag')) + ')'}
+      </span>
+    `).join('');
+  }
+
+  document.getElementById('lastTime').textContent = live.lastUpdated ? `${tr('updatedAt')}${live.lastUpdated}` : '';
+  document.getElementById('ruleCount').textContent = (customRules || []).length;
+
+  const nightBadge = document.getElementById('nightBadge');
+  if (config.nightAutoKillEnabled) {
+    nightBadge.style.display = 'inline-flex';
+    nightBadge.textContent = `${tr('nightGuard')}${String(config.nightStartHour).padStart(2,'0')}:00-${String(config.nightEndHour).padStart(2,'0')}:00 (>${config.nightKillSingleConnMB}MB)`;
+  } else {
+    nightBadge.style.display = 'none';
+  }
+
+  const totalTodayProxy = (sources || []).reduce((acc, s) => acc + (s.todayProxy || 0), 0);
+  document.getElementById('sourcePills').innerHTML = `
+    <button class="src-btn ${selectedSource === 'all' ? 'active' : ''}" onclick="selectSource('all')">
+      ${esc(tr('allProxies'))} <span style="opacity:0.8;font-weight:400;">(${fmtBytes(totalTodayProxy)})</span>
+    </button>
+    ${(sources || []).map(s => `
+      <button class="src-btn ${selectedSource === s.id ? 'active' : ''}" onclick="selectSource('${esc(s.id)}')">
+        <span class="sdot ${s.connected ? 'on' : ''}"></span>
+        ${esc(s.name)} <span style="opacity:0.8;font-weight:400;">(${fmtBytes(s.todayProxy || 0)})</span>
+      </button>
+    `).join('')}
+  `;
+
+  const monthProxy = (month?.proxyUp || 0) + (month?.proxyDown || 0);
+  document.getElementById('monthProxy').textContent = fmtBytes(monthProxy);
+
+  const subSpan = document.getElementById('subInfoSpan');
+  if (subscription && (selectedSource === 'all' || selectedSource === 'clash')) {
+    subSpan.style.display = 'inline';
+    document.getElementById('subName').textContent = subscription.name;
+    const remain = Math.max(0, subscription.total - subscription.used);
+    document.getElementById('subQuota').textContent = subscription.total > 0
+      ? `${tr('subRemain')}${fmtBytes(remain)} / ${fmtBytes(subscription.total)}`
+      : tr('subUnsynced');
+  } else {
+    subSpan.style.display = 'none';
+  }
+
+  const dp = document.getElementById('datePicker');
+  if (dp.value !== viewDate) dp.value = viewDate;
+  document.getElementById('backTodayBtn').style.display = isToday ? 'none' : 'inline-block';
+
+  const srcLabel = selectedSource === 'all' ? '' : `[${(sources.find(s => s.id === selectedSource)?.name) || selectedSource}] `;
+  const vProxy = viewSummary.proxyUp + viewSummary.proxyDown;
+  const vDirect = viewSummary.directUp + viewSummary.directDown;
+  const vAll = vProxy + vDirect;
+  const proxyPct = vAll > 0 ? (vProxy / vAll) * 100 : 0;
+  const directPct = vAll > 0 ? (vDirect / vAll) * 100 : 0;
+
+  document.getElementById('kpiDateTitle').textContent = `${srcLabel}${isToday ? tr('todayTotal') : viewDate + ' ' + tr('totalTraffic')}`;
+  document.getElementById('kpiProxyTitle').textContent = `${srcLabel}${isToday ? tr('todayProxy') : viewDate + ' ' + tr('proxyTraffic')}`;
+  document.getElementById('barChartTitle').textContent = `${srcLabel}${isToday ? tr('todayWord') : viewDate}${tr('hourlyDist')}`;
+  document.getElementById('viewDateTag').textContent = viewDate;
+
+  document.getElementById('viewAllTotal').textContent = fmtBytes(vAll);
+  document.getElementById('viewAllProxy').textContent = fmtBytes(vProxy);
+  document.getElementById('viewAllDirect').textContent = fmtBytes(vDirect);
+  document.getElementById('viewProxyRatioBar').style.width = proxyPct.toFixed(1) + '%';
+  document.getElementById('viewDirectRatioBar').style.width = directPct.toFixed(1) + '%';
+
+  document.getElementById('proxyRatioText').textContent = `${tr('ratioOfTotal')}${proxyPct.toFixed(1)}%`;
+  document.getElementById('viewProxyTotal').textContent = fmtBytes(vProxy);
+  document.getElementById('viewProxyUp').textContent = fmtBytes(viewSummary.proxyUp);
+  document.getElementById('viewProxyDown').textContent = fmtBytes(viewSummary.proxyDown);
+
+  const curHourProxy = today.currentHourProxyUp + today.currentHourProxyDown;
+  const curHourAll = curHourProxy + (today.currentHourDirectUp || 0) + (today.currentHourDirectDown || 0);
+  document.getElementById('curHourTotal').textContent = fmtBytes(curHourProxy);
+  document.getElementById('curHourUp').textContent = fmtBytes(today.currentHourProxyUp);
+  document.getElementById('curHourAll').textContent = fmtBytes(curHourAll);
+  document.getElementById('hourLimitLabel').textContent = config.hourlyLimitMB > 0 ? `${tr('limitPrefix')}${config.hourlyLimitMB} MB` : tr('alertOff');
+
+  const limitBytes = (config.hourlyLimitMB || 500) * 1024 * 1024;
+  const hourPct = limitBytes > 0 ? Math.min(100, (curHourProxy / limitBytes) * 100) : 0;
+  const bar = document.getElementById('hourProgress');
+  bar.style.width = hourPct.toFixed(1) + '%';
+  bar.className = 'progress-bar' + (hourPct >= 100 ? ' danger' : hourPct >= 70 ? ' warn' : '');
+
+  document.getElementById('liveProxyUp').textContent = fmtSpeed(live.proxyUpSpeed);
+  document.getElementById('liveProxyDown').textContent = fmtSpeed(live.proxyDownSpeed);
+  document.getElementById('liveTotalUp').textContent = fmtSpeed(live.proxyUpSpeed + live.directUpSpeed);
+  document.getElementById('liveTotalDown').textContent = fmtSpeed(live.proxyDownSpeed + live.directDownSpeed);
+  document.getElementById('connCount').textContent = live.activeConnections.length;
+
+  const allProxy = (allTime?.proxyUp || 0) + (allTime?.proxyDown || 0);
+  const allDirect = (allTime?.directUp || 0) + (allTime?.directDown || 0);
+  document.getElementById('allDaysText').textContent = tr('daysRecorded').replace('{n}', allTime?.daysCount || 0);
+  document.getElementById('allTimeTotal').textContent = fmtBytes(allProxy + allDirect);
+  document.getElementById('allTimeProxy').textContent = fmtBytes(allProxy);
+  document.getElementById('allTimeDirect').textContent = fmtBytes(allDirect);
+
+  document.getElementById('alertBadge').textContent = recentAlerts.length;
+
+  renderSpeedChart(live.speedHistory);
+  renderHourlyChart(hourly24);
+  renderTabTools();
+  renderCurrentTab();
+}
+
+function renderSpeedChart(history) {
+  const svg = document.getElementById('speedSvg');
+  if (!history || history.length < 2) {
+    svg.innerHTML = `<text x="200" y="75" text-anchor="middle" fill="var(--muted)" font-size="12">${esc(tr('collectingSpeed'))}</text>`;
+    return;
+  }
+  const upKey = speedMode === 'total' ? 'totalUp' : 'proxyUp';
+  const downKey = speedMode === 'total' ? 'totalDown' : 'proxyDown';
+  const w = 400, h = 135, padT = 12, padB = 18;
+  const maxVal = Math.max(10240, ...history.map(p => Math.max(p[upKey] || 0, p[downKey] || 0)));
+  const stepX = w / Math.max(1, history.length - 1);
+
+  const mkPath = (key) => history.map((p, i) => {
+    const x = (i * stepX).toFixed(1);
+    const y = (h - padB - (((p[key] || 0) / maxVal) * (h - padT - padB))).toFixed(1);
+    return `${i === 0 ? 'M' : 'L'}${x},${y}`;
+  }).join(' ');
+
+  svg.innerHTML = `
+    <line x1="0" y1="${padT}" x2="${w}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3,3"/>
+    <line x1="0" y1="${h - padB}" x2="${w}" y2="${h - padB}" stroke="var(--border)"/>
+    <text x="4" y="${padT + 10}" fill="var(--muted)" font-size="10">${esc(tr('peak'))}${fmtSpeed(maxVal)}</text>
+    <path d="${mkPath(downKey)}" fill="none" stroke="var(--down)" stroke-width="2"/>
+    <path d="${mkPath(upKey)}" fill="none" stroke="var(--up)" stroke-width="2"/>
+    <text x="4" y="${h - 3}" fill="var(--muted)" font-size="10">${history[0].t}</text>
+    <text x="${w - 4}" y="${h - 3}" text-anchor="end" fill="var(--muted)" font-size="10">${history[history.length - 1].t}</text>
+  `;
+}
+
+function renderHourlyChart(hourly24) {
+  const wrap = document.getElementById('hourlyChart');
+  const getVal = (h) => barMode === 'total'
+    ? (h.proxyUp + h.proxyDown + h.directUp + h.directDown)
+    : (h.proxyUp + h.proxyDown);
+
+  const maxTotal = Math.max(10 * 1024 * 1024, ...hourly24.map(getVal));
+  wrap.innerHTML = hourly24.map((h) => {
+    const direct = h.directUp + h.directDown;
+    const total = getVal(h);
+    const totalPct = Math.min(100, (total / maxTotal) * 100);
+    const upPct = total > 0 ? (h.proxyUp / total) * 100 : 0;
+    const downPct = total > 0 ? (h.proxyDown / total) * 100 : 0;
+    const directPct = (barMode === 'total' && total > 0) ? (direct / total) * 100 : 0;
+
+    return `
+      <div class="bar-col">
+        <div class="bar-tip">
+          <strong>${h.hour}</strong><br>
+          ${esc(tr('tipProxyUp'))}: ${fmtBytes(h.proxyUp)}<br>
+          ${esc(tr('tipProxyDown'))}: ${fmtBytes(h.proxyDown)}<br>
+          ${esc(tr('tipDirect'))}: ${fmtBytes(direct)}<br>
+          ${esc(tr('tipSlotTotal'))}: ${fmtBytes(h.proxyUp + h.proxyDown + direct)}
+        </div>
+        <div class="bar-track">
+          <div class="bar-stack" style="height:${Math.max(total > 0 ? 4 : 0, totalPct)}%">
+            <div class="bar-up" style="height:${upPct}%"></div>
+            <div class="bar-down" style="height:${downPct}%"></div>
+            ${barMode === 'total' ? `<div class="bar-direct" style="height:${directPct}%"></div>` : ''}
+          </div>
+        </div>
+        <div class="bar-label">${h.hour.slice(0,2)}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function switchTab(tab, btn) {
+  currentTab = tab;
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderTabTools();
+  renderCurrentTab();
+}
+
+function renderTabTools() {
+  const el = document.getElementById('tabTools');
+  const searchHtml = (currentTab === 'conns' || currentTab === 'procs' || currentTab === 'domains')
+    ? `<input type="text" id="searchBox" value="${esc(searchQuery)}" placeholder="${esc(tr('searchPh'))}" oninput="onSearchInput(this.value)" style="width:170px;padding:4px 8px;font-size:12px;">`
+    : '';
+
+  if (currentTab === 'conns') {
+    const modeKey = `conns-${currentLang}`;
+    if (!document.getElementById('searchBox') || el.dataset.mode !== modeKey) {
+      el.dataset.mode = modeKey;
+      el.innerHTML = `
+        ${searchHtml}
+        <label style="cursor:pointer;display:flex;align-items:center;gap:5px;font-size:12px;">
+          <input type="checkbox" ${proxyOnlyConns ? 'checked' : ''} onchange="toggleProxyOnly(this.checked)">
+          ${esc(tr('segProxyOnly'))}
+        </label>
+      `;
+    }
+  } else if (currentTab === 'procs' || currentTab === 'domains') {
+    const modeKey = `sort-${sortMode}-${currentLang}`;
+    if (!document.getElementById('searchBox') || el.dataset.mode !== modeKey) {
+      el.dataset.mode = modeKey;
+      el.innerHTML = `
+        ${searchHtml}
+        <div class="seg-group">
+          <button class="seg-btn ${sortMode === 'proxy' ? 'active' : ''}" onclick="setSortMode('proxy')">${esc(tr('sortProxy'))}</button>
+          <button class="seg-btn ${sortMode === 'total' ? 'active' : ''}" onclick="setSortMode('total')">${esc(tr('sortTotal'))}</button>
+        </div>
+      `;
+    }
+  } else {
+    el.dataset.mode = 'none';
+    el.innerHTML = '';
+  }
+}
+
+function renderCurrentTab() {
+  if (!state) return;
+  const wrap = document.getElementById('tabContent');
+  const q = searchQuery;
+
+  if (currentTab === 'conns') {
+    const list = state.live.activeConnections.filter(c => {
+      if (proxyOnlyConns && !c.isProxy) return false;
+      if (q && !c.process.toLowerCase().includes(q) && !c.host.toLowerCase().includes(q) && !(c.sourceName || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+    if (list.length === 0) {
+      wrap.innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted);">${esc(tr('emptyConns'))}</div>`;
+      return;
+    }
+    wrap.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>${esc(tr('thSrc'))}</th>
+            <th>${esc(tr('thProc'))}</th>
+            <th>${esc(tr('thHost'))}</th>
+            <th>${esc(tr('thChain'))}</th>
+            <th>${esc(tr('thUp'))}</th>
+            <th>${esc(tr('thDown'))}</th>
+            <th>${esc(tr('thSpeed'))}</th>
+            <th>${esc(tr('thActions'))}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${list.map(c => {
+            const isDomain = /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(c.host);
+            return `
+              <tr>
+                <td><span class="tag tag-src">${esc(c.sourceName || c.source)}</span></td>
+                <td class="mono" title="${esc(c.processPath)}">${esc(c.process)}</td>
+                <td class="mono truncate" title="${esc(c.host)}${c.port ? ':' + esc(c.port) : ''}">${esc(c.host)}${c.port ? ':' + esc(c.port) : ''}</td>
+                <td>
+                  <span class="tag ${c.isProxy ? 'tag-proxy' : 'tag-direct'}">${esc(c.isProxy ? tr('lblProxy') : tr('lblDirect'))}</span>
+                  <span style="color:var(--muted);font-size:12px;margin-left:4px;">${esc(c.chain)}</span>
+                </td>
+                <td class="up-text mono">${fmtBytes(c.upload)}</td>
+                <td class="down-text mono">${fmtBytes(c.download)}</td>
+                <td class="mono" style="font-size:11px;color:var(--muted);">↑${fmtSpeed(c.upSpeed)}<br>↓${fmtSpeed(c.downSpeed)}</td>
+                <td>
+                  <div class="btn-row">
+                    ${c.canClose ? `<button class="danger-sm" onclick="closeConn('${esc(c.source)}','${esc(c.id)}')">${esc(tr('btnCloseConn'))}</button>` : ''}
+                    ${isDomain && c.source === 'clash' ? `<button class="danger-sm" onclick="quickAddRule('DOMAIN','${esc(c.host)}','REJECT')">${esc(tr('btnBlock'))}</button>` : ''}
+                    ${isDomain && c.source === 'clash' ? `<button class="direct-sm" onclick="quickAddRule('DOMAIN','${esc(c.host)}','DIRECT')">${esc(tr('btnDirect'))}</button>` : ''}
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `;
+  } else if (currentTab === 'procs') {
+    const list = [...state.topProcesses]
+      .filter(p => !q || p.process_name.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const va = sortMode === 'total' ? (a.proxy_up + a.proxy_down + a.direct_up + a.direct_down) : (a.proxy_up + a.proxy_down);
+        const vb = sortMode === 'total' ? (b.proxy_up + b.proxy_down + b.direct_up + b.direct_down) : (b.proxy_up + b.proxy_down);
+        return vb - va;
+      });
+    if (!list.length) {
+      wrap.innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted);">${esc(tr('emptyProcs'))}</div>`;
+      return;
+    }
+    wrap.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>${esc(tr('thProcName'))}</th>
+            <th>${esc(tr('lblProxyUp'))}</th>
+            <th>${esc(tr('lblProxyDown'))}</th>
+            <th>${esc(tr('thProxyTotal'))}</th>
+            <th>${esc(tr('thDirectTotal'))}</th>
+            <th>${esc(tr('thAllTotal'))}</th>
+            <th>${esc(tr('thClashRule'))}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${list.map(p => {
+            const pSum = p.proxy_up + p.proxy_down;
+            const dSum = p.direct_up + p.direct_down;
+            const canRule = /^[a-zA-Z0-9._-]+$/.test(p.process_name);
+            return `
+              <tr>
+                <td class="mono">${esc(p.process_name)}</td>
+                <td class="up-text mono">${fmtBytes(p.proxy_up)}</td>
+                <td class="down-text mono">${fmtBytes(p.proxy_down)}</td>
+                <td class="mono"><strong>${fmtBytes(pSum)}</strong></td>
+                <td class="direct-text mono">${fmtBytes(dSum)}</td>
+                <td class="mono"><strong>${fmtBytes(pSum + dSum)}</strong></td>
+                <td>
+                  ${canRule ? `<button class="direct-sm" onclick="quickAddRule('PROCESS-NAME','${esc(p.process_name)}','DIRECT')">${esc(tr('btnProcDirect'))}</button>` : ''}
+                </td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `;
+  } else if (currentTab === 'domains') {
+    const list = [...state.topDomains]
+      .filter(d => !q || d.domain.toLowerCase().includes(q) || d.process_name.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const va = sortMode === 'total' ? (a.proxy_up + a.proxy_down + a.direct_up + a.direct_down) : (a.proxy_up + a.proxy_down);
+        const vb = sortMode === 'total' ? (b.proxy_up + b.proxy_down + b.direct_up + b.direct_down) : (b.proxy_up + b.proxy_down);
+        return vb - va;
+      });
+    if (!list.length) {
+      wrap.innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted);">${esc(tr('emptyDomains'))}</div>`;
+      return;
+    }
+    wrap.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>${esc(tr('thDomain'))}</th>
+            <th>${esc(tr('thOwnerProc'))}</th>
+            <th>${esc(tr('lblProxyUp'))}</th>
+            <th>${esc(tr('lblProxyDown'))}</th>
+            <th>${esc(tr('thProxyTotal'))}</th>
+            <th>${esc(tr('thDirectTotal'))}</th>
+            <th>${esc(tr('segTotalTraffic'))}</th>
+            <th>${esc(tr('thClashRule'))}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${list.map(d => {
+            const pSum = d.proxy_up + d.proxy_down;
+            const dSum = d.direct_up + d.direct_down;
+            const isDomain = /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(d.domain);
+            return `
+              <tr>
+                <td class="mono truncate" title="${esc(d.domain)} (${esc(d.last_chain)})">${esc(d.domain)}</td>
+                <td class="mono">${esc(d.process_name)}</td>
+                <td class="up-text mono">${fmtBytes(d.proxy_up)}</td>
+                <td class="down-text mono">${fmtBytes(d.proxy_down)}</td>
+                <td class="mono"><strong>${fmtBytes(pSum)}</strong></td>
+                <td class="direct-text mono">${fmtBytes(dSum)}</td>
+                <td class="mono"><strong>${fmtBytes(pSum + dSum)}</strong></td>
+                <td>
+                  <div class="btn-row">
+                    ${isDomain ? `<button class="danger-sm" onclick="quickAddRule('DOMAIN','${esc(d.domain)}','REJECT')">${esc(tr('btnBlock'))}</button>` : ''}
+                    ${isDomain ? `<button class="direct-sm" onclick="quickAddRule('DOMAIN','${esc(d.domain)}','DIRECT')">${esc(tr('btnDirect'))}</button>` : ''}
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `;
+  } else if (currentTab === 'daily') {
+    const list = state.dailyHistory || [];
+    if (!list.length) {
+      wrap.innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted);">${esc(tr('emptyDaily'))}</div>`;
+      return;
+    }
+    wrap.innerHTML = `
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">${esc(tr('dailyHint'))}</div>
+      <table>
+        <thead>
+          <tr>
+            <th>${esc(tr('thDate'))}</th>
+            <th>${esc(tr('lblProxyUp'))}</th>
+            <th>${esc(tr('lblProxyDown'))}</th>
+            <th>${esc(tr('thProxyTotal'))}</th>
+            <th>${esc(tr('thDirectTotal'))}</th>
+            <th>${esc(tr('thDayTotal'))}</th>
+            <th>${esc(tr('thProxyPct'))}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${list.map(d => {
+            const pSum = d.proxyUp + d.proxyDown;
+            const dSum = d.directUp + d.directDown;
+            const total = pSum + dSum;
+            const ratio = total > 0 ? ((pSum / total) * 100).toFixed(1) + '%' : '0%';
+            return `
+              <tr class="clickable" onclick="inspectDate('${esc(d.date)}')">
+                <td class="mono"><strong>${esc(d.date)}</strong> ${d.date === state.viewDate ? `<span class="tag tag-proxy">${esc(tr('curTag'))}</span>` : ''}</td>
+                <td class="up-text mono">${fmtBytes(d.proxyUp)}</td>
+                <td class="down-text mono">${fmtBytes(d.proxyDown)}</td>
+                <td class="mono"><strong>${fmtBytes(pSum)}</strong></td>
+                <td class="direct-text mono">${fmtBytes(dSum)}</td>
+                <td class="mono"><strong>${fmtBytes(total)}</strong></td>
+                <td class="mono" style="color:var(--muted);">${ratio}</td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `;
+  } else if (currentTab === 'alerts') {
+    const list = state.recentAlerts;
+    if (!list.length) {
+      wrap.innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted);">${esc(tr('emptyAlerts'))}</div>`;
+      return;
+    }
+    wrap.innerHTML = `
+      <div style="margin-bottom:10px;text-align:right;">
+        <button class="danger-sm" onclick="clearAlerts()">${esc(tr('clearAlerts'))}</button>
+      </div>
+      ${list.map(a => `
+        <div class="alert-item">
+          <div class="alert-head"><span>${esc(a.title)}</span><span class="mono" style="font-weight:400;color:var(--muted);">${esc(a.created_at)}</span></div>
+          <div class="alert-msg">${esc(a.message)}</div>
+        </div>
+      `).join('')}
+    `;
+  }
+}
+
+async function closeConn(source, id) {
+  await fetch('/api/connections/close', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source, id })
+  });
+  showToast(tr('toastClosed'));
+  fetchOverview();
+}
+
+async function quickAddRule(type, payload, action) {
+  const rule = `${type},${payload},${action}`;
+  const label = action === 'REJECT' ? tr('permReject') : tr('permDirect');
+  if (!confirm(tr('confirmRule').replace('{r}', rule).replace('{l}', label))) return;
+  const res = await fetch('/api/rules/custom', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rule })
+  });
+  const data = await res.json();
+  if (data.ok) {
+    showToast(tr('toastRuleOk').replace('{r}', rule).replace('{c}', data.closedCount || 0));
+    fetchOverview();
+  } else {
+    alert(tr('alertAddErr') + data.error);
+  }
+}
+
+function openRulesModal() {
+  renderRulesList();
+  document.getElementById('rulesModal').classList.add('show');
+}
+function renderRulesList() {
+  const list = state?.customRules || [];
+  const el = document.getElementById('rulesList');
+  if (!list.length) {
+    el.innerHTML = `<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px;">${esc(tr('emptyRules'))}</div>`;
+    return;
+  }
+  el.innerHTML = list.map(r => {
+    const parts = r.split(',');
+    const act = parts[2] || '';
+    return `
+      <div class="rule-item">
+        <span class="mono">${esc(parts[0])}, <strong>${esc(parts[1])}</strong>
+          <span class="tag ${act === 'REJECT' ? 'tag-reject' : 'tag-direct'}" style="margin-left:6px;">${esc(act)}</span>
+        </span>
+        <button class="danger-sm" onclick="deleteCustomRule('${esc(r)}')">${esc(tr('btnDelete'))}</button>
+      </div>
+    `;
+  }).join('');
+}
+async function addCustomRuleFromForm() {
+  const type = document.getElementById('newRuleType').value;
+  const payload = document.getElementById('newRulePayload').value.trim();
+  const action = document.getElementById('newRuleAction').value;
+  if (!payload) return;
+  const rule = `${type},${payload},${action}`;
+  const res = await fetch('/api/rules/custom', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rule })
+  });
+  const data = await res.json();
+  if (data.ok) {
+    document.getElementById('newRulePayload').value = '';
+    state.customRules = data.rules;
+    renderRulesList();
+    showToast(tr('toastRuleAdded').replace('{r}', rule));
+    fetchOverview();
+  } else {
+    alert(tr('alertAddErr') + data.error);
+  }
+}
+async function deleteCustomRule(rule) {
+  const res = await fetch('/api/rules/custom', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rule })
+  });
+  const data = await res.json();
+  if (data.ok) {
+    state.customRules = data.rules;
+    renderRulesList();
+    showToast(tr('toastRuleRemoved').replace('{r}', rule));
+    fetchOverview();
+  }
+}
+
+async function testAlert() {
+  await fetch('/api/alerts/test', { method: 'POST' });
+  showToast(tr('toastTestAlert'));
+  fetchOverview();
+}
+async function clearAlerts() {
+  await fetch('/api/alerts/clear', { method: 'POST' });
+  fetchOverview();
+}
+
+function renderCustomEpList() {
+  const el = document.getElementById('customEpList');
+  if (!editingCustomEps.length) {
+    el.innerHTML = `<div style="font-size:12px;color:var(--muted);padding:6px 0;">${esc(tr('emptyCustomEp'))}</div>`;
+    return;
+  }
+  el.innerHTML = editingCustomEps.map((ep, idx) => `
+    <div class="rule-item">
+      <span class="mono"><strong>${esc(ep.name)}</strong> · ${esc(ep.url)}</span>
+      <button class="danger-sm" onclick="removeCustomEp(${idx})">${esc(tr('btnRemove'))}</button>
+    </div>
+  `).join('');
+}
+function addCustomEp() {
+  const name = document.getElementById('newEpName').value.trim();
+  const url = document.getElementById('newEpUrl').value.trim();
+  const secret = document.getElementById('newEpSecret').value.trim();
+  if (!name || !url) return;
+  editingCustomEps.push({ id: name.toLowerCase().replace(/[^a-z0-9_-]/g, '') || String(Date.now()), name, url, secret });
+  document.getElementById('newEpName').value = '';
+  document.getElementById('newEpUrl').value = '';
+  document.getElementById('newEpSecret').value = '';
+  renderCustomEpList();
+}
+function removeCustomEp(idx) {
+  editingCustomEps.splice(idx, 1);
+  renderCustomEpList();
+}
+
+function openSettings() {
+  if (!state) return;
+  const c = state.config;
+  document.getElementById('cfgHourlyLimit').value = c.hourlyLimitMB;
+  document.getElementById('cfgSingleLimit').value = c.singleConnUploadLimitMB;
+  document.getElementById('cfgSustainedSpeed').value = c.sustainedUploadSpeedKB;
+  document.getElementById('cfgSustainedDur').value = c.sustainedUploadDurationSec;
+  document.getElementById('cfgNightKillEnabled').checked = c.nightAutoKillEnabled;
+  document.getElementById('cfgNightStart').value = c.nightStartHour;
+  document.getElementById('cfgNightEnd').value = c.nightEndHour;
+  document.getElementById('cfgNightKillMB').value = c.nightKillSingleConnMB;
+  document.getElementById('cfgCooldown').value = c.alertCooldownMin;
+  document.getElementById('cfgDesktopAlert').checked = c.enableDesktopAlert;
+  document.getElementById('cfgV2SingboxUrl').value = c.v2rayn?.singboxApiUrl || '';
+  document.getElementById('cfgV2XrayUrl').value = c.v2rayn?.xrayMetricsUrl || '';
+  editingCustomEps = JSON.parse(JSON.stringify(c.customEndpoints || []));
+  renderCustomEpList();
+  document.getElementById('settingsModal').classList.add('show');
+}
+function closeModal(id) { document.getElementById(id).classList.remove('show'); }
+
+async function saveSettings() {
+  const payload = {
+    hourlyLimitMB: Number(document.getElementById('cfgHourlyLimit').value),
+    singleConnUploadLimitMB: Number(document.getElementById('cfgSingleLimit').value),
+    sustainedUploadSpeedKB: Number(document.getElementById('cfgSustainedSpeed').value),
+    sustainedUploadDurationSec: Number(document.getElementById('cfgSustainedDur').value),
+    nightAutoKillEnabled: document.getElementById('cfgNightKillEnabled').checked,
+    nightStartHour: Number(document.getElementById('cfgNightStart').value),
+    nightEndHour: Number(document.getElementById('cfgNightEnd').value),
+    nightKillSingleConnMB: Number(document.getElementById('cfgNightKillMB').value),
+    alertCooldownMin: Number(document.getElementById('cfgCooldown').value),
+    enableDesktopAlert: document.getElementById('cfgDesktopAlert').checked,
+    v2rayn: {
+      singboxApiUrl: document.getElementById('cfgV2SingboxUrl').value.trim(),
+      xrayMetricsUrl: document.getElementById('cfgV2XrayUrl').value.trim()
+    },
+    customEndpoints: editingCustomEps
+  };
+  await fetch('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  closeModal('settingsModal');
+  showToast(tr('toastSaved'));
+  fetchOverview();
+}
+
+fetchOverview();
+setInterval(fetchOverview, 2000);
+</script>
+</body>
+</html>

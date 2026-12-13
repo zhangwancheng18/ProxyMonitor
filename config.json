@@ -1,0 +1,30 @@
+{
+  "port": 17897,
+  "pollIntervalMs": 1000,
+  "autoDiscover": true,
+  "clash": {
+    "enabled": true,
+    "pipePath": "",
+    "httpUrl": "",
+    "secret": "",
+    "configDir": ""
+  },
+  "v2rayn": {
+    "enabled": true,
+    "singboxApiUrl": "http://127.0.0.1:10814",
+    "singboxSecret": "",
+    "xrayMetricsUrl": "http://127.0.0.1:10812/debug/vars",
+    "xrayProxyPorts": [10808, 10809]
+  },
+  "customEndpoints": [],
+  "hourlyLimitMB": 500,
+  "singleConnUploadLimitMB": 100,
+  "sustainedUploadSpeedKB": 500,
+  "sustainedUploadDurationSec": 120,
+  "nightAutoKillEnabled": true,
+  "nightStartHour": 0,
+  "nightEndHour": 7,
+  "nightKillSingleConnMB": 200,
+  "alertCooldownMin": 15,
+  "enableDesktopAlert": true
+}
