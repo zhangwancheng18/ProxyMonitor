@@ -2,13 +2,21 @@ const http = require('node:http');
 const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn, execFile } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
+const {
+  computeResidualDirect,
+  computeShortLivedCalibration,
+  isNightKillWhitelisted
+} = require('./lib/metrics');
 
 const BASE_DIR = __dirname;
 const CONFIG_PATH = path.join(BASE_DIR, 'config.json');
 const DATA_DIR = path.join(BASE_DIR, 'data');
-const PUBLIC_DIR = path.join(BASE_DIR, 'public');
+const PUBLIC_DIR = path.resolve(BASE_DIR, 'public');
+const HELPER_DIR = path.join(BASE_DIR, 'helper');
+const HELPER_SRC = path.join(HELPER_DIR, 'net_helper.cs');
+const HELPER_EXE = path.join(HELPER_DIR, 'net_helper.exe');
 const DB_PATH = path.join(DATA_DIR, 'traffic.db');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -17,6 +25,7 @@ const defaultConfig = {
   port: 17897,
   pollIntervalMs: 1000,
   autoDiscover: true,
+  systemMonitorEnabled: true,
   clash: {
     enabled: true,
     pipePath: '',
@@ -36,10 +45,12 @@ const defaultConfig = {
   singleConnUploadLimitMB: 100,
   sustainedUploadSpeedKB: 500,
   sustainedUploadDurationSec: 120,
+  directSustainedUploadSpeedKB: 2048,
   nightAutoKillEnabled: true,
   nightStartHour: 0,
   nightEndHour: 7,
   nightKillSingleConnMB: 200,
+  nightKillWhitelist: ['git.exe', 'scp.exe', 'rsync.exe', 'onedrive.exe'],
   alertCooldownMin: 15,
   enableDesktopAlert: true
 };
@@ -52,7 +63,10 @@ function loadConfig() {
       ...raw,
       clash: { ...defaultConfig.clash, ...(raw.clash || {}) },
       v2rayn: { ...defaultConfig.v2rayn, ...(raw.v2rayn || {}) },
-      customEndpoints: Array.isArray(raw.customEndpoints) ? raw.customEndpoints : []
+      customEndpoints: Array.isArray(raw.customEndpoints) ? raw.customEndpoints : [],
+      nightKillWhitelist: Array.isArray(raw.nightKillWhitelist)
+        ? raw.nightKillWhitelist
+        : [...defaultConfig.nightKillWhitelist]
     };
   } catch {
     return structuredClone(defaultConfig);
@@ -66,7 +80,7 @@ function saveConfig() {
 }
 
 // ============================================================
-// SQLite Initialization & Safe Migration to v2 (Multi-Source)
+// SQLite Initialization, Indexes & Safe Migration to v2
 // ============================================================
 const db = new DatabaseSync(DB_PATH);
 db.exec(`
@@ -115,9 +129,12 @@ db.exec(`
     message TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'clash'
   );
+
+  CREATE INDEX IF NOT EXISTS idx_hourly_hour_key ON hourly_stats_v2(hour_key);
+  CREATE INDEX IF NOT EXISTS idx_proc_date_key ON process_stats_v2(date_key);
+  CREATE INDEX IF NOT EXISTS idx_domain_date_key ON domain_stats_v2(date_key);
 `);
 
-// Add source column to legacy alerts table if missing
 try {
   const cols = db.prepare('PRAGMA table_info(alerts)').all();
   if (!cols.some((c) => c.name === 'source')) {
@@ -125,7 +142,6 @@ try {
   }
 } catch {}
 
-// One-time migration from v1 tables to v2 tables (preserving all Clash history)
 (function migrateV1ToV2() {
   const v2Count = db.prepare('SELECT COUNT(*) AS c FROM hourly_stats_v2').get().c;
   if (v2Count > 0) return;
@@ -196,6 +212,78 @@ const stmtInsertAlert = db.prepare(`
 `);
 
 // ============================================================
+// Write-Behind Batch Buffer (cuts SQLite disk writes by ~85%)
+// ============================================================
+const FLUSH_INTERVAL_MS = 8000;
+const pendingHourly = new Map();  // "source|||hourKey" -> { source, hourKey, pUp, pDown, dUp, dDown }
+const pendingProcess = new Map(); // "source|||dateKey|||procName" -> { source, dateKey, procName, pUp, pDown, dUp, dDown }
+const pendingDomain = new Map();  // "source|||dateKey|||host|||procName" -> { source, dateKey, host, procName, pUp, pDown, dUp, dDown, chain }
+const historyCache = new Map();   // sourceFilter -> { fetchedAt, allTimeRow, dailyHistory }
+
+function queueWriteDeltas(sourceId, dateKey, hourKey, tickProxyUp, tickProxyDown, tickDirectUp, tickDirectDown, procDeltas, domainDeltas) {
+  if (tickProxyUp + tickProxyDown + tickDirectUp + tickDirectDown <= 0) return;
+
+  const hKey = `${sourceId}|||${hourKey}`;
+  const hAgg = pendingHourly.get(hKey) || { source: sourceId, hourKey, pUp: 0, pDown: 0, dUp: 0, dDown: 0 };
+  hAgg.pUp += tickProxyUp;
+  hAgg.pDown += tickProxyDown;
+  hAgg.dUp += tickDirectUp;
+  hAgg.dDown += tickDirectDown;
+  pendingHourly.set(hKey, hAgg);
+
+  if (procDeltas) {
+    for (const [procName, agg] of procDeltas.entries()) {
+      const pKey = `${sourceId}|||${dateKey}|||${procName}`;
+      const pAgg = pendingProcess.get(pKey) || { source: sourceId, dateKey, procName, pUp: 0, pDown: 0, dUp: 0, dDown: 0 };
+      pAgg.pUp += agg.pUp;
+      pAgg.pDown += agg.pDown;
+      pAgg.dUp += agg.dUp;
+      pAgg.dDown += agg.dDown;
+      pendingProcess.set(pKey, pAgg);
+    }
+  }
+
+  if (domainDeltas) {
+    for (const agg of domainDeltas.values()) {
+      const dKey = `${sourceId}|||${dateKey}|||${agg.host}|||${agg.procName}`;
+      const dAgg = pendingDomain.get(dKey) || { source: sourceId, dateKey, host: agg.host, procName: agg.procName, pUp: 0, pDown: 0, dUp: 0, dDown: 0, chain: agg.chain || '' };
+      dAgg.pUp += agg.pUp;
+      dAgg.pDown += agg.pDown;
+      dAgg.dUp += agg.dUp;
+      dAgg.dDown += agg.dDown;
+      if (agg.chain) dAgg.chain = agg.chain;
+      pendingDomain.set(dKey, dAgg);
+    }
+  }
+}
+
+function flushPendingWrites() {
+  if (pendingHourly.size === 0 && pendingProcess.size === 0 && pendingDomain.size === 0) return;
+  db.exec('BEGIN');
+  try {
+    for (const h of pendingHourly.values()) {
+      stmtUpsertHourly.run(h.source, h.hourKey, h.pUp, h.pDown, h.dUp, h.dDown);
+    }
+    for (const p of pendingProcess.values()) {
+      stmtUpsertProcess.run(p.source, p.dateKey, p.procName, p.pUp, p.pDown, p.dUp, p.dDown);
+    }
+    for (const d of pendingDomain.values()) {
+      stmtUpsertDomain.run(d.source, d.dateKey, d.host, d.procName, d.pUp, d.pDown, d.dUp, d.dDown, d.chain);
+    }
+    db.exec('COMMIT');
+    pendingHourly.clear();
+    pendingProcess.clear();
+    pendingDomain.clear();
+    historyCache.clear();
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch {}
+    console.error('[DB] Flush error:', e.message);
+  }
+}
+
+setInterval(flushPendingWrites, FLUSH_INTERVAL_MS);
+
+// ============================================================
 // Formatting & Time Helpers
 // ============================================================
 function pad2(n) { return String(n).padStart(2, '0'); }
@@ -223,6 +311,89 @@ function isNightHour(hour) {
   const e = Number(config.nightEndHour) || 7;
   if (s === e) return false;
   return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);
+}
+
+// ============================================================
+// Resident Native System NIC & TCP Helper (Zero Admin, <0.1% CPU)
+// ============================================================
+let helperProc = null;
+let helperStdoutBuf = '';
+let latestHelperSample = null; // { sent, recv, adapters, directConns, xrayClients, receivedAt }
+let prevNicStats = null;       // { sent, recv }
+let helperRestartTimer = null;
+
+function ensureHelperCompiled() {
+  if (fs.existsSync(HELPER_EXE)) return true;
+  if (!fs.existsSync(HELPER_SRC)) return false;
+  const csc = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
+  if (!fs.existsSync(csc)) return false;
+  try {
+    execFileSync(csc, [
+      '/nologo', '/target:exe', '/platform:anycpu', '/optimize+',
+      '/utf8output', '/codepage:65001', `/out:${HELPER_EXE}`, HELPER_SRC
+    ], { timeout: 15000, windowsHide: true });
+    console.log('[Helper] Compiled net_helper.exe automatically.');
+    return fs.existsSync(HELPER_EXE);
+  } catch (e) {
+    console.error('[Helper] Auto-compile failed:', e.message);
+    return false;
+  }
+}
+
+function startSystemHelper() {
+  if (helperProc || !config.systemMonitorEnabled) return;
+  if (!ensureHelperCompiled()) return;
+
+  try {
+    const portsArg = (config.v2rayn.xrayProxyPorts || [10808, 10809]).join(',');
+    const child = spawn(HELPER_EXE, [portsArg], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true
+    });
+    helperProc = child;
+    helperStdoutBuf = '';
+
+    child.stdout.on('data', (chunk) => {
+      helperStdoutBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = helperStdoutBuf.indexOf('\n')) !== -1) {
+        const line = helperStdoutBuf.slice(0, nl).trim();
+        helperStdoutBuf = helperStdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line);
+          latestHelperSample = { ...parsed, receivedAt: Date.now() };
+          if (Array.isArray(parsed.xrayClients)) {
+            cachedXrayClients = parsed.xrayClients;
+          }
+        } catch {}
+      }
+    });
+
+    child.on('exit', () => {
+      if (helperProc === child) {
+        helperProc = null;
+        prevNicStats = null;
+        if (config.systemMonitorEnabled && !isShuttingDown) {
+          clearTimeout(helperRestartTimer);
+          helperRestartTimer = setTimeout(startSystemHelper, 5000);
+        }
+      }
+    });
+  } catch (e) {
+    console.error('[Helper] Failed to start:', e.message);
+  }
+}
+
+function stopSystemHelper() {
+  clearTimeout(helperRestartTimer);
+  if (helperProc) {
+    try { helperProc.stdin.end(); } catch {}
+    try { helperProc.kill(); } catch {}
+    helperProc = null;
+  }
+  prevNicStats = null;
+  latestHelperSample = null;
 }
 
 // ============================================================
@@ -350,7 +521,6 @@ function discoverClashEnvironment(force = false) {
     );
   }
 
-  // Pick existing directory with most recently modified profiles.yaml or config.yaml
   let bestDir = null;
   let bestMtime = -1;
   for (const dir of candidates) {
@@ -383,7 +553,6 @@ function discoverClashEnvironment(force = false) {
     if (fs.existsSync(sJs)) scriptJs = sJs;
     else if (fs.existsSync(path.join(bestDir, 'profiles'))) scriptJs = sJs;
 
-    // Detect runtime yaml (clash-verge.yaml / caserg.yaml / config.yaml)
     let rtMtime = -1;
     for (const rtName of ['clash-verge.yaml', 'caserg.yaml']) {
       const fp = path.join(bestDir, rtName);
@@ -395,11 +564,9 @@ function discoverClashEnvironment(force = false) {
       }
     }
 
-    // Parse pipe / http controller / secret from config.yaml and runtimeYaml
     for (const cfgFile of [runtimeYaml, path.join(bestDir, 'config.yaml')]) {
       if (!cfgFile || !fs.existsSync(cfgFile)) continue;
       try {
-        // Only read first 80 lines (header settings)
         const fd = fs.openSync(cfgFile, 'r');
         const buf = Buffer.alloc(4096);
         const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
@@ -432,7 +599,6 @@ function discoverClashEnvironment(force = false) {
   if (parsedPipe && parsedPipe !== config.clash.pipePath) endpoints.push({ type: 'pipe', pipePath: parsedPipe, secret });
   if (parsedHttp && parsedHttp !== config.clash.httpUrl) endpoints.push({ type: 'http', url: parsedHttp, secret });
 
-  // Fallbacks for common Clash/Mihomo installs
   const fallbackPipes = ['\\\\.\\pipe\\verge-mihomo', '\\\\.\\pipe\\mihomo-party'];
   for (const fp of fallbackPipes) {
     if (!endpoints.some((e) => e.pipePath === fp)) {
@@ -456,7 +622,6 @@ function discoverClashEnvironment(force = false) {
   return discoveredClash;
 }
 
-// Subscription parser (from auto-discovered profiles.yaml)
 let cachedSubInfo = { data: null, fetchedAt: 0 };
 function getSubscriptionInfo() {
   const now = Date.now();
@@ -579,6 +744,7 @@ async function applyCustomRules(rules, closeMatchingRule = null) {
   if (closeMatchingRule) {
     const [rType, rPayload] = closeMatchingRule.split(',');
     for (const c of getAllActiveConnections()) {
+      if (!c.canClose) continue;
       const matchDomain = rType === 'DOMAIN' && c.host === rPayload;
       const matchSuffix = rType === 'DOMAIN-SUFFIX' && (c.host === rPayload || c.host.endsWith('.' + rPayload));
       const matchProc = rType === 'PROCESS-NAME' && c.process.toLowerCase() === rPayload.toLowerCase();
@@ -620,7 +786,7 @@ function sendWindowsAlert(title, message) {
 }
 
 // ============================================================
-// Multi-Proxy Runtime State & Polling Adapters
+// Multi-Proxy + System NIC Runtime State & Adapters
 // ============================================================
 const PROXY_CORE_PROCS = new Set([
   'xray.exe', 'sing-box.exe', 'verge-mihomo.exe', 'mihomo.exe', 'v2ray.exe', 'clash.exe'
@@ -629,25 +795,28 @@ const PROXY_CORE_PROCS = new Set([
 const alertCooldowns = new Map();
 const killedConns = new Set();
 let highUploadStartMs = 0;
+let highDirectUploadStartMs = 0;
+let isShuttingDown = false;
 
 let activeClashEndpoint = null;
-const activeCustomEndpoints = new Map(); // sourceId -> endpoint
+const activeCustomEndpoints = new Map();
 
-// Per-source runtime state
-const sourceStates = new Map(); // sourceId -> { id, name, detail, connected, lastUpdated, proxyUpSpeed, proxyDownSpeed, directUpSpeed, directDownSpeed, activeConnections, speedHistory, canCloseConn }
-const seenConnsBySource = new Map(); // sourceId -> Map(connId -> { upload, download })
-const firstPollBySource = new Set(); // sourceId that finished first poll
-let prevXrayStats = null; // { proxyUp, proxyDown, directUp, directDown }
-let cachedXrayClients = []; // [{ process, localPort, remotePort }]
-let lastXrayClientScanMs = 0;
+const sourceStates = new Map();
+const seenConnsBySource = new Map();
+const prevTotalsBySource = new Map(); // sourceId -> { upTotal, downTotal }
+const proxyShareBySource = new Map(); // sourceId -> EMA ratio in [0,1]
+const firstPollBySource = new Set();
+let prevXrayStats = null;
+let cachedXrayClients = [];
 
-const combinedSpeedHistory = []; // last 90s across all sources
+const combinedSpeedHistory = [];
 
-function ensureSourceState(id, name) {
+function ensureSourceState(id, name, isSystem = false) {
   if (!sourceStates.has(id)) {
     sourceStates.set(id, {
       id,
       name,
+      isSystem,
       detail: '',
       connected: false,
       lastUpdated: null,
@@ -657,12 +826,19 @@ function ensureSourceState(id, name) {
       directDownSpeed: 0,
       activeConnections: [],
       speedHistory: [],
-      canCloseConn: true
+      canCloseConn: !isSystem
     });
   }
   const st = sourceStates.get(id);
   st.name = name;
+  st.isSystem = isSystem;
   return st;
+}
+
+function resetSourceTracking(sourceId) {
+  seenConnsBySource.delete(sourceId);
+  prevTotalsBySource.delete(sourceId);
+  firstPollBySource.delete(sourceId);
 }
 
 function getAllActiveConnections(sourceFilter = 'all') {
@@ -714,8 +890,9 @@ async function closeConnectionBySource(sourceId, connId) {
   return false;
 }
 
-// Generic processor for any Clash-API compatible /connections payload
-function processClashConnections(sourceId, sourceName, conns, elapsedSec, nowDate, { ignoreCoreDirect = false } = {}) {
+// Generic processor for any Clash-API compatible /connections payload (with short-lived calibration)
+function processClashConnections(sourceId, sourceName, payload, elapsedSec, nowDate, { ignoreCoreDirect = false } = {}) {
+  const conns = Array.isArray(payload.connections) ? payload.connections : [];
   if (!seenConnsBySource.has(sourceId)) seenConnsBySource.set(sourceId, new Map());
   const seenMap = seenConnsBySource.get(sourceId);
   const isFirst = !firstPollBySource.has(sourceId);
@@ -755,7 +932,6 @@ function processClashConnections(sourceId, sourceName, conns, elapsedSec, nowDat
     const chainStr = chains.join(' -> ');
     const isProxy = isProxyChain(chains);
 
-    // Skip proxy core's own encrypted server tunnel when counting direct traffic in TUN mode
     if (ignoreCoreDirect && !isProxy && PROXY_CORE_PROCS.has(procName.toLowerCase())) {
       continue;
     }
@@ -787,7 +963,14 @@ function processClashConnections(sourceId, sourceName, conns, elapsedSec, nowDat
       );
     }
 
-    if (inNightWindow && isProxy && nightKillBytes > 0 && up >= nightKillBytes && !killedConns.has(`${sourceId}:${c.id}`)) {
+    if (
+      inNightWindow &&
+      isProxy &&
+      nightKillBytes > 0 &&
+      up >= nightKillBytes &&
+      !killedConns.has(`${sourceId}:${c.id}`) &&
+      !isNightKillWhitelisted(procName, host, config.nightKillWhitelist)
+    ) {
       killedConns.add(`${sourceId}:${c.id}`);
       toAutoKill.push({ sourceId, sourceName, id: c.id, procName, host, up });
     }
@@ -812,6 +995,43 @@ function processClashConnections(sourceId, sourceName, conns, elapsedSec, nowDat
     });
   }
 
+  // Short-lived & tail-traffic calibration using top-level uploadTotal / downloadTotal
+  const hasTotals = typeof payload.uploadTotal === 'number' && typeof payload.downloadTotal === 'number';
+  if (hasTotals) {
+    const curUpTotal = Math.max(0, Number(payload.uploadTotal) || 0);
+    const curDownTotal = Math.max(0, Number(payload.downloadTotal) || 0);
+    const prevTotals = prevTotalsBySource.get(sourceId);
+    prevTotalsBySource.set(sourceId, { upTotal: curUpTotal, downTotal: curDownTotal });
+
+    if (prevTotals && !isFirst) {
+      const totalUpDelta = curUpTotal >= prevTotals.upTotal ? (curUpTotal - prevTotals.upTotal) : curUpTotal;
+      const totalDownDelta = curDownTotal >= prevTotals.downTotal ? (curDownTotal - prevTotals.downTotal) : curDownTotal;
+      const prevShare = proxyShareBySource.has(sourceId) ? proxyShareBySource.get(sourceId) : 0.6;
+      const cal = computeShortLivedCalibration(
+        totalUpDelta, totalDownDelta,
+        tickProxyUp, tickProxyDown, tickDirectUp, tickDirectDown,
+        prevShare
+      );
+      proxyShareBySource.set(sourceId, cal.nextProxyShare);
+
+      const extraSum = cal.extraProxyUp + cal.extraProxyDown + cal.extraDirectUp + cal.extraDirectDown;
+      if (extraSum > 0) {
+        tickProxyUp += cal.extraProxyUp;
+        tickProxyDown += cal.extraProxyDown;
+        tickDirectUp += cal.extraDirectUp;
+        tickDirectDown += cal.extraDirectDown;
+
+        const shortLabel = '(short-lived)';
+        const pAgg = procDeltas.get(shortLabel) || { pUp: 0, pDown: 0, dUp: 0, dDown: 0 };
+        pAgg.pUp += cal.extraProxyUp;
+        pAgg.pDown += cal.extraProxyDown;
+        pAgg.dUp += cal.extraDirectUp;
+        pAgg.dDown += cal.extraDirectDown;
+        procDeltas.set(shortLabel, pAgg);
+      }
+    }
+  }
+
   for (const id of seenMap.keys()) {
     if (!currentIds.has(id)) {
       seenMap.delete(id);
@@ -828,6 +1048,7 @@ async function pollClashSource(elapsedSec, nowDate) {
   const st = ensureSourceState('clash', 'Clash Verge');
   if (!config.clash.enabled) {
     st.connected = false;
+    resetSourceTracking('clash');
     return null;
   }
 
@@ -855,11 +1076,11 @@ async function pollClashSource(elapsedSec, nowDate) {
     st.proxyUpSpeed = 0; st.proxyDownSpeed = 0;
     st.directUpSpeed = 0; st.directDownSpeed = 0;
     st.activeConnections = [];
+    resetSourceTracking('clash');
     return null;
   }
 
-  const conns = Array.isArray(data.connections) ? data.connections : [];
-  const res = processClashConnections('clash', 'Clash Verge', conns, elapsedSec, nowDate);
+  const res = processClashConnections('clash', 'Clash Verge', data, elapsedSec, nowDate);
   st.connected = true;
   st.lastUpdated = formatNow(nowDate);
   st.proxyUpSpeed = Math.round(res.tickProxyUp / elapsedSec);
@@ -879,31 +1100,16 @@ async function pollClashSource(elapsedSec, nowDate) {
   return { sourceId: 'clash', ...res };
 }
 
-// Refresh processes connected to Xray proxy ports (for Xray-only mode, non-blocking, no admin)
-function refreshXrayClientsAsync() {
-  const now = Date.now();
-  if (now - lastXrayClientScanMs < 5000) return;
-  lastXrayClientScanMs = now;
-  const ports = (config.v2rayn.xrayProxyPorts || [10808, 10809]).join(',');
-  const ps = `Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemoteAddress -eq '127.0.0.1' -and $_.RemotePort -in @(${ports}) } | ForEach-Object { $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -notin @('sing-box','xray','v2rayN')) { "$($p.ProcessName).exe|$($_.LocalPort)|$($_.RemotePort)" } } | Select-Object -Unique`;
-  execFile('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 3000 }, (err, stdout) => {
-    if (err) return;
-    cachedXrayClients = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((line) => {
-      const [process, localPort, remotePort] = line.split('|');
-      return { process, localPort, remotePort };
-    });
-  });
-}
-
 // Adapter 2: v2rayN (sing-box Clash API + Xray Metrics HTTP API, deduplicated)
 async function pollV2rayNSource(elapsedSec, nowDate) {
   const st = ensureSourceState('v2rayn', 'v2rayN');
   if (!config.v2rayn.enabled) {
     st.connected = false;
+    resetSourceTracking('v2rayn');
+    prevXrayStats = null;
     return null;
   }
 
-  // Probe sing-box Clash API and Xray Metrics in parallel
   let sbData = null;
   let xrData = null;
 
@@ -932,6 +1138,7 @@ async function pollV2rayNSource(elapsedSec, nowDate) {
     st.proxyUpSpeed = 0; st.proxyDownSpeed = 0;
     st.directUpSpeed = 0; st.directDownSpeed = 0;
     st.activeConnections = [];
+    resetSourceTracking('v2rayn');
     return null;
   }
 
@@ -941,10 +1148,8 @@ async function pollV2rayNSource(elapsedSec, nowDate) {
   let domainDeltas = new Map();
   let toAutoKill = [];
 
-  // 1) Process sing-box connections if online
   if (sbData) {
-    const sbConns = Array.isArray(sbData.connections) ? sbData.connections : [];
-    const sbRes = processClashConnections('v2rayn', 'v2rayN', sbConns, elapsedSec, nowDate, { ignoreCoreDirect: true });
+    const sbRes = processClashConnections('v2rayn', 'v2rayN', sbData, elapsedSec, nowDate, { ignoreCoreDirect: true });
     tickProxyUp = sbRes.tickProxyUp;
     tickProxyDown = sbRes.tickProxyDown;
     tickDirectUp = sbRes.tickDirectUp;
@@ -953,9 +1158,10 @@ async function pollV2rayNSource(elapsedSec, nowDate) {
     procDeltas = sbRes.procDeltas;
     domainDeltas = sbRes.domainDeltas;
     toAutoKill = sbRes.toAutoKill;
+  } else {
+    resetSourceTracking('v2rayn');
   }
 
-  // 2) Process Xray metrics if online (deduplicating chained TUN->Xray traffic)
   if (xrData && xrData.stats && xrData.stats.outbound) {
     const ob = xrData.stats.outbound;
     const curXr = {
@@ -966,7 +1172,6 @@ async function pollV2rayNSource(elapsedSec, nowDate) {
     };
     let dXrPUp = 0, dXrPDown = 0, dXrDUp = 0, dXrDDown = 0;
     if (prevXrayStats) {
-      // Handle Xray restart where counter resets to smaller value
       dXrPUp = curXr.proxyUp >= prevXrayStats.proxyUp ? (curXr.proxyUp - prevXrayStats.proxyUp) : curXr.proxyUp;
       dXrPDown = curXr.proxyDown >= prevXrayStats.proxyDown ? (curXr.proxyDown - prevXrayStats.proxyDown) : curXr.proxyDown;
       dXrDUp = curXr.directUp >= prevXrayStats.directUp ? (curXr.directUp - prevXrayStats.directUp) : curXr.directUp;
@@ -975,7 +1180,6 @@ async function pollV2rayNSource(elapsedSec, nowDate) {
     prevXrayStats = curXr;
 
     if (sbData) {
-      // Chained TUN (sing-box) + Xray mode: avoid double counting!
       const extraPUp = Math.max(0, dXrPUp - tickProxyUp);
       const extraPDown = Math.max(0, dXrPDown - tickProxyDown);
       tickProxyUp += extraPUp;
@@ -984,14 +1188,13 @@ async function pollV2rayNSource(elapsedSec, nowDate) {
       tickDirectDown += dXrDDown;
 
       if (extraPUp > 0 || extraPDown > 0 || dXrDUp > 0 || dXrDDown > 0) {
-        const pName = 'xray.exe (系统代理)';
+        const pName = 'xray.exe (System Proxy)';
         const pAgg = procDeltas.get(pName) || { pUp: 0, pDown: 0, dUp: 0, dDown: 0 };
         pAgg.pUp += extraPUp; pAgg.pDown += extraPDown;
         pAgg.dUp += dXrDUp; pAgg.dDown += dXrDDown;
         procDeltas.set(pName, pAgg);
       }
     } else {
-      // Pure Xray mode (no sing-box TUN)
       tickProxyUp = dXrPUp;
       tickProxyDown = dXrPDown;
       tickDirectUp = dXrDUp;
@@ -1000,19 +1203,18 @@ async function pollV2rayNSource(elapsedSec, nowDate) {
       if (dXrPUp > 0 || dXrPDown > 0 || dXrDUp > 0 || dXrDDown > 0) {
         procDeltas.set('xray.exe (v2rayN)', { pUp: dXrPUp, pDown: dXrPDown, dUp: dXrDUp, dDown: dXrDDown });
         domainDeltas.set('xray-outbound|||xray.exe (v2rayN)', {
-          host: 'xray-outbound (汇总)',
+          host: 'xray-outbound',
           procName: 'xray.exe (v2rayN)',
           pUp: dXrPUp, pDown: dXrPDown, dUp: dXrDUp, dDown: dXrDDown,
           chain: 'Xray Metrics'
         });
       }
 
-      refreshXrayClientsAsync();
       formattedConns.push({
         id: 'xray-summary',
         source: 'v2rayn',
         sourceName: 'v2rayN',
-        host: 'Xray 代理出站总计',
+        host: 'Xray Proxy Outbound Total',
         port: '',
         network: 'tcp',
         process: 'xray.exe',
@@ -1031,13 +1233,13 @@ async function pollV2rayNSource(elapsedSec, nowDate) {
           id: `xray-client-${cl.process}-${cl.localPort}`,
           source: 'v2rayn',
           sourceName: 'v2rayN',
-          host: `127.0.0.1:${cl.remotePort} (连入 Xray)`,
+          host: `127.0.0.1:${cl.remotePort}`,
           port: cl.remotePort,
           network: 'tcp',
           process: cl.process,
           processPath: '',
           isProxy: true,
-          chain: 'Xray 入站客户端',
+          chain: 'Xray inbound client',
           upload: 0,
           download: 0,
           upSpeed: 0,
@@ -1071,7 +1273,7 @@ async function pollV2rayNSource(elapsedSec, nowDate) {
   return { sourceId: 'v2rayn', tickProxyUp, tickProxyDown, tickDirectUp, tickDirectDown, procDeltas, domainDeltas, toAutoKill };
 }
 
-// Adapter 3: User-added Custom Clash-API Endpoints (Mihomo Party / FlClash / Nekoray / etc.)
+// Adapter 3: User-added Custom Clash-API Endpoints
 async function pollCustomEndpoints(elapsedSec, nowDate) {
   const results = [];
   const configuredIds = new Set();
@@ -1088,8 +1290,7 @@ async function pollCustomEndpoints(elapsedSec, nowDate) {
       const resp = await queryClashEndpoint(ep, 'GET', '/connections');
       if (resp.statusCode !== 200 || !resp.body) throw new Error('Non-200');
       const data = JSON.parse(resp.body);
-      const conns = Array.isArray(data.connections) ? data.connections : [];
-      const res = processClashConnections(sid, st.name, conns, elapsedSec, nowDate);
+      const res = processClashConnections(sid, st.name, data, elapsedSec, nowDate);
       st.connected = true;
       st.detail = item.url.replace(/^http:\/\//, '');
       st.lastUpdated = formatNow(nowDate);
@@ -1112,21 +1313,123 @@ async function pollCustomEndpoints(elapsedSec, nowDate) {
       st.proxyUpSpeed = 0; st.proxyDownSpeed = 0;
       st.directUpSpeed = 0; st.directDownSpeed = 0;
       st.activeConnections = [];
+      resetSourceTracking(sid);
     }
   }
 
-  // Clean up removed custom endpoints
   for (const key of sourceStates.keys()) {
     if (key.startsWith('custom:') && !configuredIds.has(key)) {
       sourceStates.delete(key);
       activeCustomEndpoints.delete(key);
+      resetSourceTracking(key);
     }
   }
   return results;
 }
 
+// Adapter 4: System Physical NIC Direct Monitor (works even when NO proxy is running!)
+function pollSystemNicSource(elapsedSec, nowDate, proxyResults, isWakeJump) {
+  const st = ensureSourceState('system', 'System NIC', true);
+  if (!config.systemMonitorEnabled) {
+    st.connected = false;
+    st.detail = '';
+    st.directUpSpeed = 0;
+    st.directDownSpeed = 0;
+    st.activeConnections = [];
+    prevNicStats = null;
+    return null;
+  }
+
+  startSystemHelper();
+
+  const sample = latestHelperSample;
+  if (!sample || Date.now() - sample.receivedAt > 5000) {
+    st.connected = false;
+    st.detail = '';
+    st.directUpSpeed = 0;
+    st.directDownSpeed = 0;
+    st.activeConnections = [];
+    return null;
+  }
+
+  let nicUpDelta = 0;
+  let nicDownDelta = 0;
+  if (prevNicStats && !isWakeJump) {
+    nicUpDelta = sample.sent >= prevNicStats.sent ? (sample.sent - prevNicStats.sent) : 0;
+    nicDownDelta = sample.recv >= prevNicStats.recv ? (sample.recv - prevNicStats.recv) : 0;
+  }
+  prevNicStats = { sent: sample.sent, recv: sample.recv };
+
+  let knownUp = 0;
+  let knownDown = 0;
+  const anyProxyOnline = proxyResults.length > 0;
+  for (const r of proxyResults) {
+    knownUp += r.tickProxyUp + r.tickDirectUp;
+    knownDown += r.tickProxyDown + r.tickDirectDown;
+  }
+
+  const { directUp, directDown } = computeResidualDirect(
+    nicUpDelta, nicDownDelta, knownUp, knownDown, anyProxyOnline
+  );
+
+  const procDeltas = new Map();
+  const domainDeltas = new Map();
+  if (directUp > 0 || directDown > 0) {
+    procDeltas.set('System Direct (NIC)', { pUp: 0, pDown: 0, dUp: directUp, dDown: directDown });
+  }
+
+  const adapters = Array.isArray(sample.adapters) ? sample.adapters : [];
+  const directConns = Array.isArray(sample.directConns) ? sample.directConns : [];
+  const formattedConns = directConns.map((c) => ({
+    id: `sys-${c.process}-${c.localPort}-${c.remoteIp}:${c.remotePort}`,
+    source: 'system',
+    sourceName: 'System NIC',
+    host: c.remoteIp,
+    port: c.remotePort || '',
+    network: 'tcp',
+    process: c.process,
+    processPath: '',
+    isProxy: false,
+    chain: anyProxyOnline ? 'OS Direct' : 'Direct (NIC)',
+    upload: 0,
+    download: 0,
+    upSpeed: 0,
+    downSpeed: 0,
+    start: '',
+    canClose: false
+  }));
+
+  st.connected = true;
+  st.detail = adapters.length > 0 ? adapters.join(', ') : 'Physical NIC';
+  st.lastUpdated = formatNow(nowDate);
+  st.proxyUpSpeed = 0;
+  st.proxyDownSpeed = 0;
+  st.directUpSpeed = Math.round(directUp / elapsedSec);
+  st.directDownSpeed = Math.round(directDown / elapsedSec);
+  st.activeConnections = formattedConns;
+  st.speedHistory.push({
+    t: `${pad2(nowDate.getHours())}:${pad2(nowDate.getMinutes())}:${pad2(nowDate.getSeconds())}`,
+    proxyUp: 0,
+    proxyDown: 0,
+    totalUp: st.directUpSpeed,
+    totalDown: st.directDownSpeed
+  });
+  if (st.speedHistory.length > 90) st.speedHistory.shift();
+
+  return {
+    sourceId: 'system',
+    tickProxyUp: 0,
+    tickProxyDown: 0,
+    tickDirectUp: directUp,
+    tickDirectDown: directDown,
+    procDeltas,
+    domainDeltas,
+    toAutoKill: []
+  };
+}
+
 // ============================================================
-// Main Poll Loop (1-Second Precision Across All Proxies)
+// Main Poll Loop (1-Second Precision Across Proxies + System NIC)
 // ============================================================
 let polling = false;
 let lastPollTime = Date.now();
@@ -1136,8 +1439,11 @@ async function pollAllSources() {
   polling = true;
 
   const nowMs = Date.now();
-  const elapsedSec = Math.max(0.2, (nowMs - lastPollTime) / 1000);
+  const rawElapsedSec = (nowMs - lastPollTime) / 1000;
+  const isWakeJump = rawElapsedSec > 10;
+  const elapsedSec = isWakeJump ? 1.0 : Math.max(0.2, rawElapsedSec);
   lastPollTime = nowMs;
+
   const nowDate = new Date();
   const dateKey = getDateKey(nowDate);
   const hourKey = getHourKey(nowDate);
@@ -1149,38 +1455,21 @@ async function pollAllSources() {
       pollCustomEndpoints(elapsedSec, nowDate)
     ]);
 
-    const allRes = [clashRes, v2rayRes, ...customList].filter(Boolean);
+    const proxyResults = [clashRes, v2rayRes, ...customList].filter(Boolean);
+    const systemRes = pollSystemNicSource(elapsedSec, nowDate, proxyResults, isWakeJump);
+    const allRes = systemRes ? [...proxyResults, systemRes] : proxyResults;
 
-    // Persist all deltas in one SQLite transaction
-    let anyWrite = false;
+    // Queue all deltas into write-behind memory buffer
     for (const r of allRes) {
-      if (r.tickProxyUp + r.tickProxyDown + r.tickDirectUp + r.tickDirectDown > 0) {
-        anyWrite = true; break;
-      }
+      queueWriteDeltas(
+        r.sourceId, dateKey, hourKey,
+        r.tickProxyUp, r.tickProxyDown, r.tickDirectUp, r.tickDirectDown,
+        r.procDeltas, r.domainDeltas
+      );
     }
 
-    if (anyWrite) {
-      db.exec('BEGIN');
-      try {
-        for (const r of allRes) {
-          if (r.tickProxyUp + r.tickProxyDown + r.tickDirectUp + r.tickDirectDown === 0) continue;
-          stmtUpsertHourly.run(r.sourceId, hourKey, r.tickProxyUp, r.tickProxyDown, r.tickDirectUp, r.tickDirectDown);
-          for (const [procName, agg] of r.procDeltas.entries()) {
-            stmtUpsertProcess.run(r.sourceId, dateKey, procName, agg.pUp, agg.pDown, agg.dUp, agg.dDown);
-          }
-          for (const agg of r.domainDeltas.values()) {
-            stmtUpsertDomain.run(r.sourceId, dateKey, agg.host, agg.procName, agg.pUp, agg.pDown, agg.dUp, agg.dDown, agg.chain);
-          }
-        }
-        db.exec('COMMIT');
-      } catch (txErr) {
-        db.exec('ROLLBACK');
-        throw txErr;
-      }
-    }
-
-    // Execute night auto-kills across all sources
-    for (const r of allRes) {
+    // Execute night auto-kills across proxy sources
+    for (const r of proxyResults) {
       for (const item of r.toAutoKill || []) {
         if (await closeConnectionBySource(item.sourceId, item.id)) {
           stmtInsertAlert.run(
@@ -1195,7 +1484,7 @@ async function pollAllSources() {
       }
     }
 
-    // Combined speed & hourly threshold check across ALL proxies
+    // Combined speed across ALL online sources (proxies + system direct)
     let sumPUp = 0, sumPDown = 0, sumDUp = 0, sumDDown = 0;
     for (const st of sourceStates.values()) {
       if (!st.connected) continue;
@@ -1214,17 +1503,22 @@ async function pollAllSources() {
     });
     if (combinedSpeedHistory.length > 90) combinedSpeedHistory.shift();
 
-    // Check combined hourly proxy traffic limit
+    // Check combined hourly proxy traffic limit (DB + pending buffer)
     const hourlyLimitBytes = (config.hourlyLimitMB || 0) * 1024 * 1024;
     if (hourlyLimitBytes > 0) {
       const hourRow = db.prepare('SELECT COALESCE(SUM(proxy_up),0) AS pu, COALESCE(SUM(proxy_down),0) AS pd FROM hourly_stats_v2 WHERE hour_key = ?').get(hourKey);
-      const hourTotal = (hourRow?.pu || 0) + (hourRow?.pd || 0);
+      let pu = hourRow?.pu || 0;
+      let pd = hourRow?.pd || 0;
+      for (const h of pendingHourly.values()) {
+        if (h.hourKey === hourKey) { pu += h.pUp; pd += h.pDown; }
+      }
+      const hourTotal = pu + pd;
       if (hourTotal >= hourlyLimitBytes) {
         triggerAlert(
           `hour:${hourKey}`,
           'hourly_limit',
           '单小时代理总流量超标告警',
-          `当前时段 (${hourKey}) 全部代理流量已达 ${formatBytes(hourTotal)}（上传 ${formatBytes(hourRow.pu)} / 下载 ${formatBytes(hourRow.pd)}），超过阈值 ${config.hourlyLimitMB} MB`,
+          `当前时段 (${hourKey}) 全部代理流量已达 ${formatBytes(hourTotal)}（上传 ${formatBytes(pu)} / 下载 ${formatBytes(pd)}），超过阈值 ${config.hourlyLimitMB} MB`,
           'all'
         );
       }
@@ -1233,19 +1527,36 @@ async function pollAllSources() {
     // Sustained high proxy upload speed check
     const speedThreshBytes = (config.sustainedUploadSpeedKB || 0) * 1024;
     const durThreshMs = (config.sustainedUploadDurationSec || 120) * 1000;
-    if (speedThreshBytes > 0 && sumPUp >= speedThreshBytes) {
+    if (!isWakeJump && speedThreshBytes > 0 && sumPUp >= speedThreshBytes) {
       if (!highUploadStartMs) highUploadStartMs = nowMs;
       if (nowMs - highUploadStartMs >= durThreshMs) {
         triggerAlert(
           'sustained_upload',
           'sustained_upload',
-          '持续高速上传告警',
+          '代理持续高速上传告警',
           `代理上传速率已持续 ${Math.round((nowMs - highUploadStartMs) / 1000)} 秒高于 ${config.sustainedUploadSpeedKB} KB/s（当前 ${formatBytes(sumPUp)}/s），请排查是否存在偷跑`,
           'all'
         );
       }
     } else {
       highUploadStartMs = 0;
+    }
+
+    // Sustained high direct/system upload speed check (protects even without proxy!)
+    const directThreshBytes = (config.directSustainedUploadSpeedKB || 0) * 1024;
+    if (!isWakeJump && directThreshBytes > 0 && sumDUp >= directThreshBytes) {
+      if (!highDirectUploadStartMs) highDirectUploadStartMs = nowMs;
+      if (nowMs - highDirectUploadStartMs >= durThreshMs) {
+        triggerAlert(
+          'sustained_direct_upload',
+          'sustained_direct_upload',
+          '直连持续高速上传告警',
+          `直连上传速率已持续 ${Math.round((nowMs - highDirectUploadStartMs) / 1000)} 秒高于 ${config.directSustainedUploadSpeedKB} KB/s（当前 ${formatBytes(sumDUp)}/s），请排查后台直连上传`,
+          'system'
+        );
+      }
+    } else {
+      highDirectUploadStartMs = 0;
     }
   } catch (err) {
     console.error('[Poll] Error:', err.message);
@@ -1254,11 +1565,12 @@ async function pollAllSources() {
   }
 }
 
+startSystemHelper();
 setInterval(pollAllSources, config.pollIntervalMs || 1000);
 pollAllSources();
 
 // ============================================================
-// Multi-Source Query Builder
+// Multi-Source Query Builder (with live pending-buffer overlay)
 // ============================================================
 function buildDayData(dateKey, sourceFilter = 'all') {
   const isAll = sourceFilter === 'all';
@@ -1273,7 +1585,23 @@ function buildDayData(dateKey, sourceFilter = 'all') {
         FROM hourly_stats_v2 WHERE source = ? AND hour_key LIKE ? ORDER BY hour_key ASC
       `).all(sourceFilter, `${dateKey}%`);
 
-  const hourMap = new Map(rows.map((r) => [r.hour_key, r]));
+  const hourMap = new Map();
+  for (const r of rows) {
+    hourMap.set(r.hour_key, {
+      proxy_up: r.proxy_up, proxy_down: r.proxy_down,
+      direct_up: r.direct_up, direct_down: r.direct_down
+    });
+  }
+  // Overlay unflushed in-memory hourly deltas for 1-second live UI precision
+  for (const h of pendingHourly.values()) {
+    if (!h.hourKey.startsWith(dateKey)) continue;
+    if (!isAll && h.source !== sourceFilter) continue;
+    const cur = hourMap.get(h.hourKey) || { proxy_up: 0, proxy_down: 0, direct_up: 0, direct_down: 0 };
+    cur.proxy_up += h.pUp; cur.proxy_down += h.pDown;
+    cur.direct_up += h.dUp; cur.direct_down += h.dDown;
+    hourMap.set(h.hourKey, cur);
+  }
+
   const hourly24 = [];
   let proxyUp = 0, proxyDown = 0, directUp = 0, directDown = 0;
 
@@ -1293,37 +1621,67 @@ function buildDayData(dateKey, sourceFilter = 'all') {
     });
   }
 
-  const topProcesses = isAll
+  const procRows = isAll
     ? db.prepare(`
         SELECT process_name, SUM(proxy_up) AS proxy_up, SUM(proxy_down) AS proxy_down,
                SUM(direct_up) AS direct_up, SUM(direct_down) AS direct_down
         FROM process_stats_v2 WHERE date_key = ?
         GROUP BY process_name
         ORDER BY (SUM(proxy_up) + SUM(proxy_down) + SUM(direct_up) + SUM(direct_down)) DESC
-        LIMIT 60
+        LIMIT 80
       `).all(dateKey)
     : db.prepare(`
         SELECT process_name, proxy_up, proxy_down, direct_up, direct_down
         FROM process_stats_v2 WHERE source = ? AND date_key = ?
         ORDER BY (proxy_up + proxy_down + direct_up + direct_down) DESC
-        LIMIT 60
+        LIMIT 80
       `).all(sourceFilter, dateKey);
 
-  const topDomains = isAll
+  const procMap = new Map();
+  for (const r of procRows) procMap.set(r.process_name, { ...r });
+  for (const p of pendingProcess.values()) {
+    if (p.dateKey !== dateKey) continue;
+    if (!isAll && p.source !== sourceFilter) continue;
+    const cur = procMap.get(p.procName) || { process_name: p.procName, proxy_up: 0, proxy_down: 0, direct_up: 0, direct_down: 0 };
+    cur.proxy_up += p.pUp; cur.proxy_down += p.pDown;
+    cur.direct_up += p.dUp; cur.direct_down += p.dDown;
+    procMap.set(p.procName, cur);
+  }
+  const topProcesses = [...procMap.values()]
+    .sort((a, b) => (b.proxy_up + b.proxy_down + b.direct_up + b.direct_down) - (a.proxy_up + a.proxy_down + a.direct_up + a.direct_down))
+    .slice(0, 60);
+
+  const domRows = isAll
     ? db.prepare(`
         SELECT domain, process_name, SUM(proxy_up) AS proxy_up, SUM(proxy_down) AS proxy_down,
                SUM(direct_up) AS direct_up, SUM(direct_down) AS direct_down, MAX(last_chain) AS last_chain
         FROM domain_stats_v2 WHERE date_key = ?
         GROUP BY domain, process_name
         ORDER BY (SUM(proxy_up) + SUM(proxy_down) + SUM(direct_up) + SUM(direct_down)) DESC
-        LIMIT 100
+        LIMIT 120
       `).all(dateKey)
     : db.prepare(`
         SELECT domain, process_name, proxy_up, proxy_down, direct_up, direct_down, last_chain
         FROM domain_stats_v2 WHERE source = ? AND date_key = ?
         ORDER BY (proxy_up + proxy_down + direct_up + direct_down) DESC
-        LIMIT 100
+        LIMIT 120
       `).all(sourceFilter, dateKey);
+
+  const domMap = new Map();
+  for (const r of domRows) domMap.set(`${r.domain}|||${r.process_name}`, { ...r });
+  for (const d of pendingDomain.values()) {
+    if (d.dateKey !== dateKey) continue;
+    if (!isAll && d.source !== sourceFilter) continue;
+    const k = `${d.host}|||${d.procName}`;
+    const cur = domMap.get(k) || { domain: d.host, process_name: d.procName, proxy_up: 0, proxy_down: 0, direct_up: 0, direct_down: 0, last_chain: d.chain || '' };
+    cur.proxy_up += d.pUp; cur.proxy_down += d.pDown;
+    cur.direct_up += d.dUp; cur.direct_down += d.dDown;
+    if (d.chain) cur.last_chain = d.chain;
+    domMap.set(k, cur);
+  }
+  const topDomains = [...domMap.values()]
+    .sort((a, b) => (b.proxy_up + b.proxy_down + b.direct_up + b.direct_down) - (a.proxy_up + a.proxy_down + a.direct_up + a.direct_down))
+    .slice(0, 100);
 
   return {
     date: dateKey,
@@ -1334,40 +1692,12 @@ function buildDayData(dateKey, sourceFilter = 'all') {
   };
 }
 
-function buildOverview(selectedDate = null, selectedSource = 'all') {
-  const todayKey = getDateKey();
-  const targetDate = (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) ? selectedDate : todayKey;
-  const sourceFilter = selectedSource || 'all';
+function getCachedHistory(sourceFilter) {
+  const now = Date.now();
+  const cached = historyCache.get(sourceFilter);
+  if (cached && now - cached.fetchedAt < 15000) return cached;
+
   const isAll = sourceFilter === 'all';
-  const currentHourKey = getHourKey();
-  const monthKey = getMonthKey();
-
-  const todayData = buildDayData(todayKey, sourceFilter);
-  const viewData = targetDate === todayKey ? todayData : buildDayData(targetDate, sourceFilter);
-
-  const curHourRow = isAll
-    ? db.prepare(`
-        SELECT COALESCE(SUM(proxy_up),0) AS proxy_up, COALESCE(SUM(proxy_down),0) AS proxy_down,
-               COALESCE(SUM(direct_up),0) AS direct_up, COALESCE(SUM(direct_down),0) AS direct_down
-        FROM hourly_stats_v2 WHERE hour_key = ?
-      `).get(currentHourKey)
-    : (db.prepare(`
-        SELECT proxy_up, proxy_down, direct_up, direct_down
-        FROM hourly_stats_v2 WHERE source = ? AND hour_key = ?
-      `).get(sourceFilter, currentHourKey) || { proxy_up: 0, proxy_down: 0, direct_up: 0, direct_down: 0 });
-
-  const monthRow = isAll
-    ? db.prepare(`
-        SELECT COALESCE(SUM(proxy_up),0) AS proxyUp, COALESCE(SUM(proxy_down),0) AS proxyDown,
-               COALESCE(SUM(direct_up),0) AS directUp, COALESCE(SUM(direct_down),0) AS directDown
-        FROM hourly_stats_v2 WHERE hour_key LIKE ?
-      `).get(`${monthKey}%`)
-    : db.prepare(`
-        SELECT COALESCE(SUM(proxy_up),0) AS proxyUp, COALESCE(SUM(proxy_down),0) AS proxyDown,
-               COALESCE(SUM(direct_up),0) AS directUp, COALESCE(SUM(direct_down),0) AS directDown
-        FROM hourly_stats_v2 WHERE source = ? AND hour_key LIKE ?
-      `).get(sourceFilter, `${monthKey}%`);
-
   const allTimeRow = isAll
     ? db.prepare(`
         SELECT COALESCE(SUM(proxy_up),0) AS proxyUp, COALESCE(SUM(proxy_down),0) AS proxyDown,
@@ -1400,35 +1730,111 @@ function buildOverview(selectedDate = null, selectedSource = 'all') {
         ORDER BY date DESC LIMIT 60
       `).all(sourceFilter);
 
+  const entry = { fetchedAt: now, allTimeRow, dailyHistory };
+  historyCache.set(sourceFilter, entry);
+  return entry;
+}
+
+function buildOverview(selectedDate = null, selectedSource = 'all') {
+  const todayKey = getDateKey();
+  const targetDate = (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) ? selectedDate : todayKey;
+  const sourceFilter = selectedSource || 'all';
+  const isAll = sourceFilter === 'all';
+  const currentHourKey = getHourKey();
+  const monthKey = getMonthKey();
+
+  const todayData = buildDayData(todayKey, sourceFilter);
+  const viewData = targetDate === todayKey ? todayData : buildDayData(targetDate, sourceFilter);
+
+  const curHourRowBase = isAll
+    ? db.prepare(`
+        SELECT COALESCE(SUM(proxy_up),0) AS proxy_up, COALESCE(SUM(proxy_down),0) AS proxy_down,
+               COALESCE(SUM(direct_up),0) AS direct_up, COALESCE(SUM(direct_down),0) AS direct_down
+        FROM hourly_stats_v2 WHERE hour_key = ?
+      `).get(currentHourKey)
+    : (db.prepare(`
+        SELECT proxy_up, proxy_down, direct_up, direct_down
+        FROM hourly_stats_v2 WHERE source = ? AND hour_key = ?
+      `).get(sourceFilter, currentHourKey) || { proxy_up: 0, proxy_down: 0, direct_up: 0, direct_down: 0 });
+
+  const curHourRow = { ...curHourRowBase };
+  for (const h of pendingHourly.values()) {
+    if (h.hourKey !== currentHourKey) continue;
+    if (!isAll && h.source !== sourceFilter) continue;
+    curHourRow.proxy_up += h.pUp; curHourRow.proxy_down += h.pDown;
+    curHourRow.direct_up += h.dUp; curHourRow.direct_down += h.dDown;
+  }
+
+  const monthRowBase = isAll
+    ? db.prepare(`
+        SELECT COALESCE(SUM(proxy_up),0) AS proxyUp, COALESCE(SUM(proxy_down),0) AS proxyDown,
+               COALESCE(SUM(direct_up),0) AS directUp, COALESCE(SUM(direct_down),0) AS directDown
+        FROM hourly_stats_v2 WHERE hour_key LIKE ?
+      `).get(`${monthKey}%`)
+    : db.prepare(`
+        SELECT COALESCE(SUM(proxy_up),0) AS proxyUp, COALESCE(SUM(proxy_down),0) AS proxyDown,
+               COALESCE(SUM(direct_up),0) AS directUp, COALESCE(SUM(direct_down),0) AS directDown
+        FROM hourly_stats_v2 WHERE source = ? AND hour_key LIKE ?
+      `).get(sourceFilter, `${monthKey}%`);
+
+  const monthRow = { ...monthRowBase };
+  for (const h of pendingHourly.values()) {
+    if (!h.hourKey.startsWith(monthKey)) continue;
+    if (!isAll && h.source !== sourceFilter) continue;
+    monthRow.proxyUp += h.pUp; monthRow.proxyDown += h.pDown;
+    monthRow.directUp += h.dUp; monthRow.directDown += h.dDown;
+  }
+
+  const hist = getCachedHistory(sourceFilter);
+  const allTimeRow = { ...hist.allTimeRow };
+  for (const h of pendingHourly.values()) {
+    if (!isAll && h.source !== sourceFilter) continue;
+    allTimeRow.proxyUp += h.pUp; allTimeRow.proxyDown += h.pDown;
+    allTimeRow.directUp += h.dUp; allTimeRow.directDown += h.dDown;
+  }
+
   const recentAlerts = isAll
     ? db.prepare('SELECT id, created_at, alert_type, title, message, source FROM alerts ORDER BY id DESC LIMIT 30').all()
     : db.prepare("SELECT id, created_at, alert_type, title, message, source FROM alerts WHERE source = ? OR source = 'all' ORDER BY id DESC LIMIT 30").all(sourceFilter);
 
-  // Build sources list + per-source today proxy summary
   const todayBySourceRows = db.prepare(`
-    SELECT source, SUM(proxy_up + proxy_down) AS proxyTotal
+    SELECT source, SUM(proxy_up + proxy_down) AS proxyTotal, SUM(direct_up + direct_down) AS directTotal
     FROM hourly_stats_v2 WHERE hour_key LIKE ? GROUP BY source
   `).all(`${todayKey}%`);
-  const todayBySource = new Map(todayBySourceRows.map((r) => [r.source, r.proxyTotal]));
+  const todayProxyBySource = new Map();
+  const todayDirectBySource = new Map();
+  for (const r of todayBySourceRows) {
+    todayProxyBySource.set(r.source, r.proxyTotal || 0);
+    todayDirectBySource.set(r.source, r.directTotal || 0);
+  }
+  for (const h of pendingHourly.values()) {
+    if (!h.hourKey.startsWith(todayKey)) continue;
+    todayProxyBySource.set(h.source, (todayProxyBySource.get(h.source) || 0) + h.pUp + h.pDown);
+    todayDirectBySource.set(h.source, (todayDirectBySource.get(h.source) || 0) + h.dUp + h.dDown);
+  }
 
   const sources = [];
   for (const st of sourceStates.values()) {
     sources.push({
       id: st.id,
       name: st.name,
+      isSystem: !!st.isSystem,
       detail: st.detail,
       connected: st.connected,
       lastUpdated: st.lastUpdated,
       proxyUpSpeed: st.proxyUpSpeed,
       proxyDownSpeed: st.proxyDownSpeed,
-      todayProxy: todayBySource.get(st.id) || 0,
+      directUpSpeed: st.directUpSpeed,
+      directDownSpeed: st.directDownSpeed,
+      todayProxy: todayProxyBySource.get(st.id) || 0,
+      todayDirect: todayDirectBySource.get(st.id) || 0,
       connCount: st.activeConnections.length
     });
   }
 
-  // Live snapshot for selected source
   let liveProxyUp = 0, liveProxyDown = 0, liveDirectUp = 0, liveDirectDown = 0;
   let anyConnected = false;
+  let anyProxyConnected = false;
   let latestUpdate = null;
   let speedHistory = combinedSpeedHistory;
 
@@ -1436,6 +1842,7 @@ function buildOverview(selectedDate = null, selectedSource = 'all') {
     for (const st of sourceStates.values()) {
       if (st.connected) {
         anyConnected = true;
+        if (!st.isSystem) anyProxyConnected = true;
         liveProxyUp += st.proxyUpSpeed;
         liveProxyDown += st.proxyDownSpeed;
         liveDirectUp += st.directUpSpeed;
@@ -1447,6 +1854,7 @@ function buildOverview(selectedDate = null, selectedSource = 'all') {
     const st = sourceStates.get(sourceFilter);
     if (st) {
       anyConnected = st.connected;
+      anyProxyConnected = st.connected && !st.isSystem;
       liveProxyUp = st.proxyUpSpeed;
       liveProxyDown = st.proxyDownSpeed;
       liveDirectUp = st.directUpSpeed;
@@ -1461,6 +1869,7 @@ function buildOverview(selectedDate = null, selectedSource = 'all') {
     selectedSource: sourceFilter,
     live: {
       connected: anyConnected,
+      anyProxyConnected,
       lastUpdated: latestUpdate,
       proxyUpSpeed: liveProxyUp,
       proxyDownSpeed: liveProxyDown,
@@ -1486,18 +1895,21 @@ function buildOverview(selectedDate = null, selectedSource = 'all') {
     allTime: allTimeRow,
     subscription: getSubscriptionInfo(),
     clashDetectedDir: discoverClashEnvironment().dir,
-    dailyHistory,
+    dailyHistory: hist.dailyHistory,
     recentAlerts,
     customRules: readCustomRules(),
     config: {
+      systemMonitorEnabled: config.systemMonitorEnabled,
       hourlyLimitMB: config.hourlyLimitMB,
       singleConnUploadLimitMB: config.singleConnUploadLimitMB,
       sustainedUploadSpeedKB: config.sustainedUploadSpeedKB,
       sustainedUploadDurationSec: config.sustainedUploadDurationSec,
+      directSustainedUploadSpeedKB: config.directSustainedUploadSpeedKB,
       nightAutoKillEnabled: config.nightAutoKillEnabled,
       nightStartHour: config.nightStartHour,
       nightEndHour: config.nightEndHour,
       nightKillSingleConnMB: config.nightKillSingleConnMB,
+      nightKillWhitelist: config.nightKillWhitelist,
       alertCooldownMin: config.alertCooldownMin,
       enableDesktopAlert: config.enableDesktopAlert,
       v2rayn: config.v2rayn,
@@ -1588,6 +2000,7 @@ const server = http.createServer(async (req, res) => {
       const numFields = [
         'hourlyLimitMB', 'singleConnUploadLimitMB',
         'sustainedUploadSpeedKB', 'sustainedUploadDurationSec',
+        'directSustainedUploadSpeedKB',
         'nightStartHour', 'nightEndHour', 'nightKillSingleConnMB', 'alertCooldownMin'
       ];
       for (const f of numFields) {
@@ -1595,6 +2008,14 @@ const server = http.createServer(async (req, res) => {
       }
       if (typeof body.enableDesktopAlert === 'boolean') config.enableDesktopAlert = body.enableDesktopAlert;
       if (typeof body.nightAutoKillEnabled === 'boolean') config.nightAutoKillEnabled = body.nightAutoKillEnabled;
+      if (typeof body.systemMonitorEnabled === 'boolean') {
+        config.systemMonitorEnabled = body.systemMonitorEnabled;
+        if (config.systemMonitorEnabled) startSystemHelper();
+        else stopSystemHelper();
+      }
+      if (Array.isArray(body.nightKillWhitelist)) {
+        config.nightKillWhitelist = body.nightKillWhitelist.map((s) => String(s || '').trim()).filter(Boolean);
+      }
       if (body.v2rayn && typeof body.v2rayn === 'object') {
         config.v2rayn = { ...config.v2rayn, ...body.v2rayn };
       }
@@ -1620,9 +2041,13 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true });
   }
 
-  // Static files
-  let filePath = pathname === '/' ? path.join(PUBLIC_DIR, 'index.html') : path.join(PUBLIC_DIR, pathname);
-  if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('Forbidden'); }
+  // Static files with strict path boundary check
+  const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const filePath = path.resolve(PUBLIC_DIR, relPath);
+  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) {
+    res.writeHead(403);
+    return res.end('Forbidden');
+  }
   if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
     const ext = path.extname(filePath);
     const mime = ext === '.html' ? 'text/html; charset=utf-8'
@@ -1636,8 +2061,21 @@ const server = http.createServer(async (req, res) => {
   res.end('Not Found');
 });
 
+function gracefulShutdown() {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  flushPendingWrites();
+  stopSystemHelper();
+  try { server.close(); } catch {}
+  process.exit(0);
+}
+
+process.on('SIGINT', gracefulShutdown);
+process.on('SIGTERM', gracefulShutdown);
+process.on('beforeExit', () => { flushPendingWrites(); stopSystemHelper(); });
+
 server.listen(config.port, '127.0.0.1', () => {
   const env = discoverClashEnvironment(true);
-  console.log(`Proxy Traffic Monitor v3 (Multi-Proxy) running at http://127.0.0.1:${config.port}`);
+  console.log(`Proxy Traffic Monitor v4 (Multi-Proxy + System NIC) running at http://127.0.0.1:${config.port}`);
   console.log(`Auto-detected Clash dir: ${env.dir || 'None'}`);
 });

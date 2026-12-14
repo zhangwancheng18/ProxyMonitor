@@ -1,5 +1,6 @@
-# Runtime SQLite traffic history & logs
+# Runtime SQLite traffic history, logs & compiled helper binary
 data/
+helper/net_helper.exe
 *.db
 *.db-shm
 *.db-wal

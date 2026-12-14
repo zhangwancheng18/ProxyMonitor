@@ -389,6 +389,12 @@
 <div id="settingsModal" class="modal-bg">
   <div class="modal">
     <h2 data-i18n="mSetTitle">告警、熔断与多代理接口设置</h2>
+    <div class="section-title" data-i18n="mSetSec0">本机无代理直连监控（免管理员）</div>
+    <div class="field" style="display:flex;align-items:center;gap:8px;">
+      <input type="checkbox" id="cfgSystemMonitor">
+      <label for="cfgSystemMonitor" style="margin:0;color:var(--text);" data-i18n="fSysMon">启用物理网卡监控（不开代理也能监控全机流量，开代理时自动去重）</label>
+    </div>
+
     <div class="section-title" data-i18n="mSetSec1">基础告警阈值</div>
     <div class="field-row">
       <div class="field">
@@ -402,13 +408,17 @@
     </div>
     <div class="field-row">
       <div class="field">
-        <label data-i18n="fSustSpeed">持续高速上传速率（KB/s，0=关闭）</label>
+        <label data-i18n="fSustSpeed">代理持续高速上传（KB/s，0=关闭）</label>
         <input type="number" id="cfgSustainedSpeed" min="0" step="100">
       </div>
       <div class="field">
-        <label data-i18n="fSustDur">持续时长触发（秒）</label>
-        <input type="number" id="cfgSustainedDur" min="10" step="10">
+        <label data-i18n="fDirectSustSpeed">直连持续高速上传（KB/s，0=关闭）</label>
+        <input type="number" id="cfgDirectSustainedSpeed" min="0" step="256">
       </div>
+    </div>
+    <div class="field">
+      <label data-i18n="fSustDur">持续时长触发（秒）</label>
+      <input type="number" id="cfgSustainedDur" min="10" step="10">
     </div>
 
     <div class="section-title" data-i18n="mSetSec2">夜间自动熔断（对所有支持 API 的代理生效）</div>
@@ -435,6 +445,10 @@
         <label data-i18n="fCooldown">同类告警冷却（分钟）</label>
         <input type="number" id="cfgCooldown" min="1" step="1">
       </div>
+    </div>
+    <div class="field">
+      <label data-i18n="fNightWhitelist">夜间熔断白名单（进程名或域名，逗号分隔）</label>
+      <input type="text" id="cfgNightWhitelist" placeholder="git.exe, scp.exe, rsync.exe, onedrive.exe">
     </div>
     <div class="field" style="display:flex;align-items:center;gap:8px;">
       <input type="checkbox" id="cfgDesktopAlert">
@@ -514,12 +528,15 @@ const PM_I18N = {
     lblProxyUp: '代理上传', lblProxyDown: '代理下载', segTotalTraffic: '总流量',
     tabConns: '实时活跃连接', tabProcs: '进程排行', tabDomains: '域名排行',
     tabDaily: '每日历史统计', tabAlerts: '告警记录',
-    mSetTitle: '告警、熔断与多代理接口设置', mSetSec1: '基础告警阈值',
+    mSetTitle: '告警、熔断与多代理接口设置', mSetSec0: '本机无代理直连监控（免管理员）',
+    fSysMon: '启用物理网卡监控（不开代理也能监控全机流量，开代理时自动去重）',
+    mSetSec1: '基础告警阈值',
     fHourly: '单小时代理上限（MB，0=关闭）', fSingle: '单连接上传告警（MB，0=关闭）',
-    fSustSpeed: '持续高速上传速率（KB/s，0=关闭）', fSustDur: '持续时长触发（秒）',
+    fSustSpeed: '代理持续高速上传（KB/s，0=关闭）', fDirectSustSpeed: '直连持续高速上传（KB/s，0=关闭）', fSustDur: '持续时长触发（秒）',
     mSetSec2: '夜间自动熔断（对所有支持 API 的代理生效）', fNightEnable: '启用夜间异常上传自动断开连接',
     fNightStart: '夜间开始小时（0-23）', fNightEnd: '夜间结束小时（0-23）',
     fNightMB: '夜间单连接自动熔断（MB）', fCooldown: '同类告警冷却（分钟）',
+    fNightWhitelist: '夜间熔断白名单（进程名或域名，逗号分隔）',
     fDesktopAlert: '启用 Windows 桌面弹窗通知',
     mSetSec3: 'v2rayN 接口地址（默认自动适配）', fSingbox: 'sing-box Clash API 地址', fXray: 'Xray Metrics 地址',
     mSetSec4: '其他自定义 Clash API 代理（Mihomo Party / FlClash / Nekoray 等）',
@@ -572,12 +589,15 @@ const PM_I18N = {
     lblProxyUp: 'Proxy Up', lblProxyDown: 'Proxy Down', segTotalTraffic: 'Total',
     tabConns: 'Active Connections', tabProcs: 'Top Processes', tabDomains: 'Top Domains',
     tabDaily: 'Daily History', tabAlerts: 'Alerts',
-    mSetTitle: 'Alerts, Auto-Kill & Proxy Endpoints', mSetSec1: 'Alert Thresholds',
+    mSetTitle: 'Alerts, Auto-Kill & Proxy Endpoints', mSetSec0: 'Direct System NIC Monitor (No Admin Required)',
+    fSysMon: 'Monitor physical NIC directly (works without proxy; auto-deduplicates when proxy is active)',
+    mSetSec1: 'Alert Thresholds',
     fHourly: 'Hourly Proxy Limit (MB, 0=off)', fSingle: 'Single-Conn Upload Alert (MB, 0=off)',
-    fSustSpeed: 'Sustained Upload Speed (KB/s, 0=off)', fSustDur: 'Trigger Duration (sec)',
+    fSustSpeed: 'Proxy Sustained Upload (KB/s, 0=off)', fDirectSustSpeed: 'Direct Sustained Upload (KB/s, 0=off)', fSustDur: 'Trigger Duration (sec)',
     mSetSec2: 'Night Auto-Kill (all API-capable proxies)', fNightEnable: 'Auto-close abnormal upload connections at night',
     fNightStart: 'Night Start Hour (0-23)', fNightEnd: 'Night End Hour (0-23)',
     fNightMB: 'Night Single-Conn Kill Threshold (MB)', fCooldown: 'Alert Cooldown (min)',
+    fNightWhitelist: 'Night Auto-Kill Whitelist (process/domain, comma-separated)',
     fDesktopAlert: 'Enable Windows desktop toast notifications',
     mSetSec3: 'v2rayN API Endpoints (auto-detected by default)', fSingbox: 'sing-box Clash API URL', fXray: 'Xray Metrics URL',
     mSetSec4: 'Custom Clash API Endpoints (Mihomo Party / FlClash / Nekoray)',
@@ -627,6 +647,7 @@ let speedMode = 'proxy';
 let barMode = 'proxy';
 let sortMode = 'proxy';
 let proxyOnlyConns = true;
+let userToggledModes = false;
 let searchQuery = '';
 let editingCustomEps = [];
 
@@ -692,14 +713,31 @@ function esc(s) {
   return String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 }
 
-function selectSource(srcId) { selectedSource = srcId; fetchOverview(); }
+function selectSource(srcId) {
+  selectedSource = srcId;
+  if (srcId === 'system') {
+    speedMode = 'total';
+    barMode = 'total';
+    proxyOnlyConns = false;
+    document.getElementById('speedModeProxy').classList.remove('active');
+    document.getElementById('speedModeTotal').classList.add('active');
+    document.getElementById('barModeProxy').classList.remove('active');
+    document.getElementById('barModeTotal').classList.add('active');
+    document.getElementById('directLegend').style.display = 'inline-flex';
+    const tools = document.getElementById('tabTools');
+    if (tools) tools.dataset.mode = '';
+  }
+  fetchOverview();
+}
 function setSpeedMode(m) {
+  userToggledModes = true;
   speedMode = m;
   document.getElementById('speedModeProxy').classList.toggle('active', m === 'proxy');
   document.getElementById('speedModeTotal').classList.toggle('active', m === 'total');
   if (state) renderSpeedChart(state.live.speedHistory);
 }
 function setBarMode(m) {
+  userToggledModes = true;
   barMode = m;
   document.getElementById('barModeProxy').classList.toggle('active', m === 'proxy');
   document.getElementById('barModeTotal').classList.toggle('active', m === 'total');
@@ -707,7 +745,7 @@ function setBarMode(m) {
   if (state) renderHourlyChart(state.hourly24);
 }
 function setSortMode(m) { sortMode = m; renderTabTools(); renderCurrentTab(); }
-function toggleProxyOnly(checked) { proxyOnlyConns = checked; renderCurrentTab(); }
+function toggleProxyOnly(checked) { userToggledModes = true; proxyOnlyConns = checked; renderCurrentTab(); }
 function onSearchInput(val) { searchQuery = val.trim().toLowerCase(); renderCurrentTab(); }
 function onDateChange(val) { selectedDate = val || ''; fetchOverview(); }
 function jumpToToday() { selectedDate = ''; fetchOverview(); }
@@ -760,15 +798,29 @@ function renderAll() {
     nightBadge.style.display = 'none';
   }
 
-  const totalTodayProxy = (sources || []).reduce((acc, s) => acc + (s.todayProxy || 0), 0);
+  // Auto-switch to Total/Direct view when only System NIC is online (no proxy running)
+  if (!userToggledModes && live.connected && !live.anyProxyConnected && speedMode === 'proxy') {
+    speedMode = 'total';
+    barMode = 'total';
+    proxyOnlyConns = false;
+    document.getElementById('speedModeProxy').classList.remove('active');
+    document.getElementById('speedModeTotal').classList.add('active');
+    document.getElementById('barModeProxy').classList.remove('active');
+    document.getElementById('barModeTotal').classList.add('active');
+    document.getElementById('directLegend').style.display = 'inline-flex';
+    const tools = document.getElementById('tabTools');
+    if (tools) tools.dataset.mode = '';
+  }
+
+  const totalTodayAll = (sources || []).reduce((acc, s) => acc + (s.todayProxy || 0) + (s.todayDirect || 0), 0);
   document.getElementById('sourcePills').innerHTML = `
     <button class="src-btn ${selectedSource === 'all' ? 'active' : ''}" onclick="selectSource('all')">
-      ${esc(tr('allProxies'))} <span style="opacity:0.8;font-weight:400;">(${fmtBytes(totalTodayProxy)})</span>
+      ${esc(tr('allProxies'))} <span style="opacity:0.8;font-weight:400;">(${fmtBytes(totalTodayAll)})</span>
     </button>
     ${(sources || []).map(s => `
       <button class="src-btn ${selectedSource === s.id ? 'active' : ''}" onclick="selectSource('${esc(s.id)}')">
         <span class="sdot ${s.connected ? 'on' : ''}"></span>
-        ${esc(s.name)} <span style="opacity:0.8;font-weight:400;">(${fmtBytes(s.todayProxy || 0)})</span>
+        ${esc(s.name)} <span style="opacity:0.8;font-weight:400;">(${fmtBytes(s.isSystem ? (s.todayDirect || 0) : (s.todayProxy || 0))})</span>
       </button>
     `).join('')}
   `;
@@ -1307,14 +1359,17 @@ function removeCustomEp(idx) {
 function openSettings() {
   if (!state) return;
   const c = state.config;
+  document.getElementById('cfgSystemMonitor').checked = c.systemMonitorEnabled !== false;
   document.getElementById('cfgHourlyLimit').value = c.hourlyLimitMB;
   document.getElementById('cfgSingleLimit').value = c.singleConnUploadLimitMB;
   document.getElementById('cfgSustainedSpeed').value = c.sustainedUploadSpeedKB;
+  document.getElementById('cfgDirectSustainedSpeed').value = c.directSustainedUploadSpeedKB || 0;
   document.getElementById('cfgSustainedDur').value = c.sustainedUploadDurationSec;
   document.getElementById('cfgNightKillEnabled').checked = c.nightAutoKillEnabled;
   document.getElementById('cfgNightStart').value = c.nightStartHour;
   document.getElementById('cfgNightEnd').value = c.nightEndHour;
   document.getElementById('cfgNightKillMB').value = c.nightKillSingleConnMB;
+  document.getElementById('cfgNightWhitelist').value = (c.nightKillWhitelist || []).join(', ');
   document.getElementById('cfgCooldown').value = c.alertCooldownMin;
   document.getElementById('cfgDesktopAlert').checked = c.enableDesktopAlert;
   document.getElementById('cfgV2SingboxUrl').value = c.v2rayn?.singboxApiUrl || '';
@@ -1326,15 +1381,20 @@ function openSettings() {
 function closeModal(id) { document.getElementById(id).classList.remove('show'); }
 
 async function saveSettings() {
+  const wlRaw = document.getElementById('cfgNightWhitelist').value || '';
+  const wl = wlRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean);
   const payload = {
+    systemMonitorEnabled: document.getElementById('cfgSystemMonitor').checked,
     hourlyLimitMB: Number(document.getElementById('cfgHourlyLimit').value),
     singleConnUploadLimitMB: Number(document.getElementById('cfgSingleLimit').value),
     sustainedUploadSpeedKB: Number(document.getElementById('cfgSustainedSpeed').value),
+    directSustainedUploadSpeedKB: Number(document.getElementById('cfgDirectSustainedSpeed').value),
     sustainedUploadDurationSec: Number(document.getElementById('cfgSustainedDur').value),
     nightAutoKillEnabled: document.getElementById('cfgNightKillEnabled').checked,
     nightStartHour: Number(document.getElementById('cfgNightStart').value),
     nightEndHour: Number(document.getElementById('cfgNightEnd').value),
     nightKillSingleConnMB: Number(document.getElementById('cfgNightKillMB').value),
+    nightKillWhitelist: wl,
     alertCooldownMin: Number(document.getElementById('cfgCooldown').value),
     enableDesktopAlert: document.getElementById('cfgDesktopAlert').checked,
     v2rayn: {

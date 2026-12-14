@@ -2,6 +2,7 @@
   "port": 17897,
   "pollIntervalMs": 1000,
   "autoDiscover": true,
+  "systemMonitorEnabled": true,
   "clash": {
     "enabled": true,
     "pipePath": "",
@@ -21,10 +22,12 @@
   "singleConnUploadLimitMB": 100,
   "sustainedUploadSpeedKB": 500,
   "sustainedUploadDurationSec": 120,
+  "directSustainedUploadSpeedKB": 2048,
   "nightAutoKillEnabled": true,
   "nightStartHour": 0,
   "nightEndHour": 7,
   "nightKillSingleConnMB": 200,
+  "nightKillWhitelist": ["git.exe", "scp.exe", "rsync.exe", "onedrive.exe"],
   "alertCooldownMin": 15,
   "enableDesktopAlert": true
 }
